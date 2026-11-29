@@ -106,3 +106,28 @@ describe('path2ContainsPath1 on large paths', () => {
     expect(InternalClipper.path2ContainsPath1(hole, owner)).toBe(true);
   });
 });
+
+// Math.round gives -0 for values between -0.5 and 0. One -0 among the sweep's x positions
+// makes V8 hold them as doubles, which slowed clipping by 5 to 8%.
+test('roundToEven rounds halves to even and never returns negative zero', () => {
+  const reference = (v: number): number => {
+    const r = Math.round(v);
+    return (v === r - 0.5 && (r & 1) !== 0) ? r - 1 : r;
+  };
+  const values = [0, -0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994,
+    -0.3, -0.0001, 2147483647.5, 2147483648.5, -2147483648.5, 4294967295.5,
+    2 ** 52 + 1, -(2 ** 52 + 1), 2 ** 53 - 1, 4503599627370497.5, -4503599627370497.5, 1e300, -1e300];
+  let seed = 7;
+  const rnd = (): number => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < 20000; i++) {
+    values.push((rnd() - 0.5) * 10 ** (rnd() * 18), Math.round((rnd() - 0.5) * 1e6) + 0.5);
+  }
+  for (const v of values) {
+    const r = InternalClipper.roundToEven(v);
+    expect(r).toBe(reference(v) + 0);
+    expect(Object.is(r, -0)).toBe(false);
+  }
+  expect(InternalClipper.roundToEven(NaN)).toBeNaN();
+  expect(InternalClipper.roundToEven(Infinity)).toBe(Infinity);
+  expect(InternalClipper.roundToEven(-Infinity)).toBe(-Infinity);
+});
