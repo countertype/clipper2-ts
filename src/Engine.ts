@@ -737,6 +737,10 @@ export class ClipperBase {
   // Cache Z callback for the duration of an execute to avoid repeated virtual calls
   // to getZCallback() in hot paths.
   protected zCallbackInternal: ZCallback64 | ZCallbackD | undefined = undefined;
+  // points that split and the join checks make at a crossing, which intersectEdges
+  // does not pass to setZ; collected only while a crossing is processed with a Z callback
+  private collectCrossingOps: boolean = false;
+  private readonly crossingOps: OutPt[] = [];
 
   public preserveCollinear: boolean = true;
   public reverseSolution: boolean = false;
@@ -795,6 +799,21 @@ export class ClipperBase {
       }
       zCallback(ae2.bot, ae2.top, ae1.bot, ae1.top, intersectPt);
     }
+  }
+
+  // Calls setZ for each collected point it has not reached. setZ replaces a point's
+  // pt with a copy, so a point still holding pt itself has not been reached.
+  private setCrossingZ(ae1: Active, ae2: Active, pt: Point64): void {
+    this.collectCrossingOps = false;
+    const ops = this.crossingOps;
+    if (ops.length === 0) return;
+    // the open edge first, as intersectEdges passes them
+    const first = ClipperBase.isOpen(ae2) ? ae2 : ae1;
+    const second = first === ae1 ? ae2 : ae1;
+    for (let i = 0; i < ops.length; i++) {
+      if (ops[i].pt === pt) this.setZ(first, second, ops[i]);
+    }
+    ops.length = 0;
   }
 
   // Helper functions
@@ -932,6 +951,8 @@ private static topX(ae: Active, currentY: number): number {
     this.outrecList.length = 0;
     this.horzSegList.length = 0;
     this.horzJoinList.length = 0;
+    this.collectCrossingOps = false;
+    this.crossingOps.length = 0;
   }
 
   public clear(): void {
@@ -1269,6 +1290,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
     const horzIsOpen = ClipperBase.isOpen(horz);
     const y = horz.bot.y;
+    const hasZ = this.zCallbackInternal !== undefined;
 
     const vertexMax = horzIsOpen ?
       this.getCurrYMaximaVertexOpen(horz) :
@@ -1334,17 +1356,20 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
         }
 
         const pt = { x: ae.curX, y };
+        if (hasZ) this.collectCrossingOps = true;
 
         if (isLeftToRight) {
           this.intersectEdges(horz, ae, pt);
           this.swapPositionsInAEL(horz, ae);
           this.checkJoinLeft(ae, pt);
+          if (hasZ) this.setCrossingZ(horz, ae, pt);
           horz.curX = ae.curX;
           ae = horz.nextInAEL;
         } else {
           this.intersectEdges(ae, horz, pt);
           this.swapPositionsInAEL(ae, horz);
           this.checkJoinRight(ae, pt);
+          if (hasZ) this.setCrossingZ(ae, horz, pt);
           horz.curX = ae.curX;
           ae = horz.prevInAEL;
         }
@@ -1396,6 +1421,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
   // Closed-path-only horizontal processing (no open-path branching).
   private doHorizontalClosed(horz: Active): void {
     const y = horz.bot.y;
+    const hasZ = this.zCallbackInternal !== undefined;
     const vertexMax = this.getCurrYMaximaVertex(horz);
 
     let isLeftToRight = this.resetHorzDirection(horz, vertexMax);
@@ -1444,17 +1470,20 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
         }
 
         const pt = { x: ae.curX, y };
+        if (hasZ) this.collectCrossingOps = true;
 
         if (isLeftToRight) {
           this.intersectEdges(horz, ae, pt);
           this.swapPositionsInAEL(horz, ae);
           this.checkJoinLeft(ae, pt);
+          if (hasZ) this.setCrossingZ(horz, ae, pt);
           horz.curX = ae.curX;
           ae = horz.nextInAEL;
         } else {
           this.intersectEdges(ae, horz, pt);
           this.swapPositionsInAEL(ae, horz);
           this.checkJoinRight(ae, pt);
+          if (hasZ) this.setCrossingZ(ae, horz, pt);
           horz.curX = ae.curX;
           ae = horz.prevInAEL;
         }
@@ -1932,6 +1961,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
     // Now as we process these intersections, we must sometimes adjust the order
     // to ensure that intersecting edges are always adjacent ...
+    const hasZ = this.zCallbackInternal !== undefined;
     for (let i = 0; i < this.intersectList.length; ++i) {
       if (!this.edgesAdjacentInAEL(this.intersectList[i])) {
         let j = i + 1;
@@ -1941,6 +1971,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       }
 
       const node = this.intersectList[i];
+      if (hasZ) this.collectCrossingOps = true;
       this.intersectEdges(node.edge1, node.edge2, node.pt);
       this.swapPositionsInAEL(node.edge1, node.edge2);
 
@@ -1948,6 +1979,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       node.edge2.curX = node.pt.x;
       this.checkJoinLeft(node.edge2, node.pt, true);
       this.checkJoinRight(node.edge1, node.pt, true);
+      if (hasZ) this.setCrossingZ(node.edge1, node.edge2, node.pt);
     }
   }
 
@@ -2549,7 +2581,8 @@ protected newOutRec(): OutRec {
     if (!InternalClipper.isCollinear(ae.top, pt, prev.top)) return;
 
     if (ae.outrec!.idx === prev.outrec!.idx) {
-      this.addLocalMaxPoly(prev, ae, pt);
+      const op = this.addLocalMaxPoly(prev, ae, pt);
+      if (this.collectCrossingOps && op !== null) this.crossingOps.push(op);
     } else if (ae.outrec!.idx < prev.outrec!.idx) {
       this.joinOutrecPaths(ae, prev);
     } else {
@@ -2576,7 +2609,8 @@ protected newOutRec(): OutRec {
     if (!InternalClipper.isCollinear(ae.top, pt, next.top)) return;
 
     if (ae.outrec!.idx === next.outrec!.idx) {
-      this.addLocalMaxPoly(ae, next, pt);
+      const op = this.addLocalMaxPoly(ae, next, pt);
+      if (this.collectCrossingOps && op !== null) this.crossingOps.push(op);
     } else if (ae.outrec!.idx < next.outrec!.idx) {
       this.joinOutrecPaths(ae, next);
     } else {
@@ -2892,15 +2926,17 @@ protected newOutRec(): OutRec {
   }
 
   private split(e: Active, currPt: Point64): void {
+    let op: OutPt;
     if (e.joinWith === JoinWith.Right) {
       e.joinWith = JoinWith.None;
       e.nextInAEL!.joinWith = JoinWith.None;
-      this.addLocalMinPoly(e, e.nextInAEL!, currPt, true);
+      op = this.addLocalMinPoly(e, e.nextInAEL!, currPt, true);
     } else {
       e.joinWith = JoinWith.None;
       e.prevInAEL!.joinWith = JoinWith.None;
-      this.addLocalMinPoly(e.prevInAEL!, e, currPt, true);
+      op = this.addLocalMinPoly(e.prevInAEL!, e, currPt, true);
     }
+    if (this.collectCrossingOps) this.crossingOps.push(op);
   }
 
   private setSides(outrec: OutRec, startEdge: Active, endEdge: Active): void {

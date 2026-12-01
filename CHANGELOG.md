@@ -2,6 +2,12 @@
 
 All changes to this project will be documented in this file
 
+## [Unreleased]
+
+### Fixed
+
+- `Engine`: the Z callback is called for points made by a split or a join at a crossing, which kept `z = 0` (PolyClipping/Clipper2 [e4b7b4c4](https://github.com/PolyClipping/Clipper2/commit/e4b7b4c4), [#16](https://github.com/PolyClipping/Clipper2/issues/16))
+
 ## [2.0.1-20]
 
 ### Deprecated
