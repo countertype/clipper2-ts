@@ -3386,7 +3386,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
       }
     }
 
-    // the last band whose top is not below the ring's top
+    // the last band that starts at or before the ring's top
     let lo = 0;
     let hi = bands.length / 3;
     while (lo < hi) {
