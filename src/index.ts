@@ -79,12 +79,6 @@ export {
   Minkowski
 } from './Minkowski.js';
 
-// Export triangulation functionality
-export {
-  TriangulateResult,
-  Delaunay
-} from './Triangulation.js';
-
 // Export main Clipper namespace with convenience functions
 export * as Clipper from './Clipper.js';
 
@@ -151,8 +145,6 @@ export {
   ramerDouglasPeuckerPaths,
   ramerDouglasPeuckerD,
   ramerDouglasPeuckerPathsD,
-  triangulate,
-  triangulateD,
   polyTreeToPaths64,
   polyTreeToPathsD
 } from './Clipper.js';

@@ -2,6 +2,18 @@
 
 All changes to this project will be documented in this file
 
+## [3.0.0]
+
+### Removed
+
+- `Triangulation`: `triangulate`, `triangulateD`, `Delaunay` and `TriangulateResult` are removed, as announced in 2.0.1-20, since Clipper2 has withdrawn its triangulation module ([#41](https://github.com/countertype/clipper2-ts/issues/41))
+
+### Fixed
+
+- `Engine`: the Z callback is called for points made by a split or a join at a crossing, which kept `z = 0` (PolyClipping/Clipper2 [e4b7b4c4](https://github.com/PolyClipping/Clipper2/commit/e4b7b4c4), [#16](https://github.com/PolyClipping/Clipper2/issues/16))
+- `Engine`: a `PolyTree` no longer returns a polygon as a hole of another that it overlaps by less than a unit along an edge; such a ring is nested where the sweep closed it (PolyClipping/Clipper2 [a0871caa](https://github.com/PolyClipping/Clipper2/commit/a0871caa), [#15](https://github.com/PolyClipping/Clipper2/issues/15))
+- `Offset`: shrinking a polygon no longer leaves one-unit edges beside nearly flat concave corners, which now use the crossing of the two offset edges (PolyClipping/Clipper2 [8b2458bf](https://github.com/PolyClipping/Clipper2/commit/8b2458bf), [#20](https://github.com/PolyClipping/Clipper2/issues/20))
+
 ## [2.0.1-20]
 
 ### Deprecated

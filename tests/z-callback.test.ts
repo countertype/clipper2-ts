@@ -73,6 +73,57 @@ describe('Z Callback Tests (Point64)', () => {
       }
     }
   });
+
+  // PolyClipping/Clipper2#16, as tested upstream
+  it('calls the Z callback for a point made by a join at a crossing', () => {
+    // (2,2) is made by checkJoinRight after subject (2,3)-(0,0) crosses clip (0,5)-(3,0)
+    const subject: Paths64 = [
+      [{ x: 0, y: 2, z: 1 }, { x: 2, y: 3, z: 2 }, { x: 0, y: 0, z: 3 }],
+      [{ x: 0, y: 5, z: 4 }, { x: 3, y: 3, z: 5 }, { x: 0, y: 0, z: 6 }],
+    ];
+    const clip: Paths64 = [[{ x: 3, y: 0, z: 7 }, { x: 2, y: 4, z: 8 }, { x: 0, y: 5, z: 9 }]];
+
+    const c64 = new Clipper64();
+    c64.zCallback = (bot1, top1, bot2, top2, pt) => {
+      pt.z = bot1.z! * 1000 + top1.z! * 100 + bot2.z! * 10 + top2.z!;
+    };
+    c64.addSubject(subject);
+    c64.addClip(clip);
+    const solution: Paths64 = [];
+    c64.execute(ClipType.Intersection, FillRule.NonZero, solution);
+
+    expect(solution).toHaveLength(1);
+    expect(solution[0].map(pt => [pt.x, pt.y])).toEqual([[2, 4], [0, 5], [2, 2]]);
+    expect(solution[0][2].z).toBe(2397);
+    // the input points are left as given
+    expect(subject[0].map(pt => pt.z)).toEqual([1, 2, 3]);
+  });
+
+  it('gives every output point an input z or the callback z', () => {
+    // each needs a different one of: split, the left and right join checks, and
+    // crossings from the intersection list and from a horizontal with and without open paths
+    const cases: [number[][], number[][], number[][], FillRule][] = [
+      [[[2,5, 4,1, 3,3, 1,3, 4,2]], [], [], FillRule.Positive],
+      [[[6,1, 2,6, 8,2, 3,1, 1,3]], [[7,9, 4,7, 1,0]], [], FillRule.Positive],
+      [[[0,5, 4,5, 1,4, 1,0]], [], [[3,2, 5,5, 5,5, 0,2]], FillRule.EvenOdd],
+      [[[9,2, 5,3, 0,3, 4,0, 4,0]], [[0,8, 0,5, 2,8, 4,1]], [], FillRule.Negative],
+      [[[7,8, 2,7, 9,7, 8,4, 1,0, 5,3, 3,5, 7,4]], [], [[4,3, 7,6, 1,2, 7,2]], FillRule.EvenOdd],
+    ];
+    const withZ = (paths: number[][]): Paths64 => paths.map(c => Clipper.makePath(c).map(pt => ({ ...pt, z: 1 })));
+    for (const [subject, clip, open, fillRule] of cases) {
+      const c64 = new Clipper64();
+      c64.zCallback = (_bot1, _top1, _bot2, _top2, pt) => { pt.z = 7; };
+      c64.addSubject(withZ(subject));
+      c64.addClip(withZ(clip));
+      c64.addOpenSubject(withZ(open));
+      const closed: Paths64 = [];
+      const opened: Paths64 = [];
+      c64.execute(ClipType.Union, fillRule, closed, opened);
+      const zs = closed.concat(opened).flat().map(pt => pt.z);
+      expect(zs.length).toBeGreaterThan(0);
+      expect(zs.filter(z => z !== 1 && z !== 7)).toEqual([]);
+    }
+  });
 });
 
 describe('Z Callback Tests (PointD)', () => {

@@ -1,7 +1,7 @@
 {
   "name": "clipper2-ts",
-  "version": "2.0.1-20",
-  "description": "TypeScript port of Clipper2 polygon clipping, boolean operations, offsetting, and triangulation library",
+  "version": "3.0.0",
+  "description": "TypeScript port of Clipper2 polygon clipping, boolean operations, and offsetting library",
   "type": "module",
   "main": "dist/index.js",
   "module": "dist/clipper2.min.mjs",
@@ -14,7 +14,7 @@
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc && rolldown -c rolldown.config.ts",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc && rolldown -c rolldown.config.ts",
     "dev": "tsc --watch",
     "test": "vitest --run",
     "test:watch": "vitest --watch",

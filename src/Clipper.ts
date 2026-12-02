@@ -20,7 +20,6 @@ import { Clipper64, ClipperD, PolyTree64, PolyTreeD, PolyPathD } from './Engine.
 import { ClipperOffset, JoinType, EndType } from './Offset.js';
 import { RectClip64, RectClipLines64 } from './RectClip.js';
 import { Minkowski } from './Minkowski.js';
-import { Delaunay, TriangulateResult } from './Triangulation.js';
 
 // BigInt constant — avoid BigInt literal syntax (0n) to sidestep
 // terser BigInt constant-folding issues in some consuming build setups.
@@ -1070,40 +1069,6 @@ export function ellipseD(center: PointD, radiusX: number, radiusY: number = 0, s
   return result;
 }
 
-// Triangulation
-// Triangulates non-intersecting outer/hole contours.
-// useDelaunay: optimize interior edges using Delaunay legalization (default true).
-// preserveCollinear: keep every boundary segment, or return fail where one can't
-// be kept (default false).
-/** @deprecated Triangulation will be removed in the next release. See https://github.com/countertype/clipper2-ts/issues/41 */
-export function triangulate(pp: Paths64, useDelaunay: boolean = true, preserveCollinear: boolean = false): { result: TriangulateResult, solution: Paths64 } {
-  const d = new Delaunay(useDelaunay, preserveCollinear);
-  return d.execute(pp);
-}
-
-// decPlaces: decimal precision for the integer grid, clamped to 0..8.
-// useDelaunay and preserveCollinear: as for triangulate, on the rounded coordinates.
-/** @deprecated Triangulation will be removed in the next release. See https://github.com/countertype/clipper2-ts/issues/41 */
-export function triangulateD(pp: PathsD, decPlaces: number, useDelaunay: boolean = true, preserveCollinear: boolean = false): { result: TriangulateResult, solution: PathsD } {
-  let scale: number;
-  if (decPlaces <= 0) scale = 1.0;
-  else if (decPlaces > 8) scale = Math.pow(10.0, 8.0);
-  else scale = Math.pow(10.0, decPlaces);
-
-  const pp64 = scalePaths64(pp, scale);
-
-  const d = new Delaunay(useDelaunay, preserveCollinear);
-  const { result, solution: sol64 } = d.execute(pp64);
-
-  let solution: PathsD;
-  if (result === TriangulateResult.success) {
-    solution = scalePathsD(sol64, 1.0 / scale);
-  } else {
-    solution = [];
-  }
-  return { result, solution };
-}
-
 /**
  * @deprecated Use named exports or \`import * as Clipper\` instead
  * Compatibility alias for direct imports from Clipper.js
@@ -1200,7 +1165,5 @@ export const Clipper = {
   pointInPolygon,
   pointInPolygonD,
   ellipse,
-  ellipseD,
-  triangulate,
-  triangulateD
+  ellipseD
 };
