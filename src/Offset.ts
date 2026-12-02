@@ -964,10 +964,18 @@ export class ClipperOffset {
   private offsetPolygon(group: Group, path: Path64): void {
     this.pathOut = [];
     const cnt = path.length;
-    let prev = cnt - 1;
-    for (let i = 0; i < cnt; i++) {
-      this.offsetPoint(group, path, i, prev);
-      prev = i;
+    // a corner made from the crossing keeps its vertex's z and skips the Z callback
+    const shrinking = group.outerSign !== 0 && this.delta < 0 && this.delta > -17592186044416 && // -2^44
+      this.deltaCallback === null;
+
+    if (shrinking && cnt >= 3) {
+      this.offsetPolygonCrossings(group, path);
+    } else {
+      let prev = cnt - 1;
+      for (let i = 0; i < cnt; i++) {
+        this.offsetPoint(group, path, i, prev);
+        prev = i;
+      }
     }
 
     // a reversed group's outers come out negative, but the solution's outers are always positive
@@ -975,6 +983,57 @@ export class ClipperOffset {
 
     // pathOut is freshly allocated per call, so push directly (no spread clone needed)
     this.solution.push(this.pathOut);
+  }
+
+  // how far each edge must reach past vertex j for its concave join to become the crossing
+  // of the two offset edges, 0 if it can't
+  private crossingReach(path: Path64, j: number, k: number): number {
+    const sinA = InternalClipper.crossProductD(this.normals[j], this.normals[k]);
+    const cosA = InternalClipper.dotProductD(this.normals[j], this.normals[k]);
+    if (sinA * this.groupDelta >= 0 || cosA < 0) return 0;
+
+    // only where rounding can move a tip across the other offset edge. Rounding the crossing can
+    // still leave a sliver about a unit wide where a shape is shrunk past its width.
+    const absDelta = Math.abs(this.groupDelta);
+    if (absDelta * (1 - cosA) >= 2) return 0;
+
+    // beyond this a double can't place the crossing, or the sweep its edges, to within a unit
+    const limit = 4503599627370496 - 2 * absDelta; // 2^52
+    const next = path[j + 1 === path.length ? 0 : j + 1];
+    const pj = path[j];
+    const pk = path[k];
+    if (!(Math.abs(pk.x) < limit && Math.abs(pk.y) < limit && Math.abs(pj.x) < limit &&
+      Math.abs(pj.y) < limit && Math.abs(next.x) < limit && Math.abs(next.y) < limit)) return 0;
+
+    return Math.abs(this.groupDelta * sinA) + 1; // a unit for rounding
+  }
+
+  // Before rounding, both incident strips cover a concave join's loop, so dropping it leaves the region unchanged
+  // unless another path's offset winds there. The reach sums stop two dropped loops relying on one strip.
+  private offsetPolygonCrossings(group: Group, path: Path64): void {
+    const n = path.length;
+    const reachFirst = this.crossingReach(path, 0, n - 1);
+    let reachK = this.crossingReach(path, n - 1, n - 2);
+    let reachJ = reachFirst;
+
+    for (let j = 0, k = n - 1; j < n; k = j, j++) {
+      const next = j + 1 === n ? 0 : j + 1;
+      const reachNext = next !== 0 ? this.crossingReach(path, next, j) : reachFirst;
+      const kx = path[j].x - path[k].x;
+      const ky = path[j].y - path[k].y;
+      const nx = path[next].x - path[j].x;
+      const ny = path[next].y - path[j].y;
+
+      if (reachJ > 0 && reachK + reachJ <= Math.sqrt(kx * kx + ky * ky) &&
+        reachJ + reachNext <= Math.sqrt(nx * nx + ny * ny)) {
+        this.doMiter(path, j, k, InternalClipper.dotProductD(this.normals[j], this.normals[k]));
+      } else {
+        this.offsetPoint(group, path, j, k);
+      }
+
+      reachK = reachJ;
+      reachJ = reachNext;
+    }
   }
 
   private offsetOpenJoined(group: Group, path: Path64): void {

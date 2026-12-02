@@ -432,4 +432,24 @@ describe('offset tests ported from upstream TestOffsets.cpp', () => {
     const solution2 = Clipper.inflatePaths([subject1, [{ x: 0, y: 20 }]], 2, JoinType.Miter, EndType.Polygon);
     expect(Math.abs(Clipper.areaPaths(solution2))).toBe(122 + 16); // the point becomes a separate 4x4 square
   });
+
+  test('TestOffsetsShrinkingNearlyFlatJoins (upstream #20)', () => {
+    // a circle of radius 25000 with 111 vertices, so each offset tip lies within a unit of the other offset line
+    const circle: Path64 = [];
+    for (let i = 0; i < 111; i++) {
+      const a = 2 * Math.PI * i / 111;
+      circle.push({ x: Math.round(156176 + 25000 * Math.cos(a)), y: Math.round(149930 + 25000 * Math.sin(a)) });
+    }
+
+    // rounding left a 1-unit edge beside some corners
+    for (const delta of [-50, -364]) {
+      const solution = Clipper.inflatePaths([circle], delta, JoinType.Miter, EndType.Polygon, 1.2);
+      expect(solution).toHaveLength(1);
+      const ring = solution[0];
+      expect(ring).toHaveLength(circle.length);
+      for (let j = 0, k = ring.length - 1; j < ring.length; k = j++) {
+        expect(distance(ring[k], ring[j])).toBeGreaterThanOrEqual(10);
+      }
+    }
+  });
 });
