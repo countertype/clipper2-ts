@@ -277,6 +277,76 @@ describe('path2ContainsPath1 with every vertex of path1 on path2', () => {
   });
 });
 
+describe('rings that overlap by under a unit nest where the sweep closed them', () => {
+  test('TestPolytreeHoles11', () => {
+    // the last subject ring lies beside the first output ring, but its first two vertices test inside it
+    const subject: Paths64 = [
+      Clipper.makePath([145,49, -84,-41, 55,28]),
+      Clipper.makePath([0,0, -7,-2, -91,-44, -73,-31]),
+      Clipper.makePath([245,79, 16,-12, 154,58]),
+      Clipper.makePath([99,30, 93,27, 7,-16, 26,-1]),
+    ];
+    const clip: Paths64 = [
+      Clipper.makePath([3,-1, -37,0, -87,-49]),
+      Clipper.makePath([100,29, 61,29, 12,-19]),
+    ];
+    const c = new Clipper64();
+    c.preserveCollinear = true;
+    c.addSubject(subject);
+    c.addClip(clip);
+    const tree = new PolyTree64();
+    expect(c.execute(ClipType.Difference, FillRule.Negative, tree)).toBe(true);
+    expect(tree.count).toBe(3);
+    for (let i = 0; i < tree.count; i++) expect(tree.child(i).count).toBe(0);
+  });
+
+  test('TestPolytreeUnion4 (upstream #15)', () => {
+    // T's long edge runs within half a unit inside Q's, so two of T's vertices test inside Q though the third is
+    // far out. T and Q must stay siblings when other rings change the sweep owner chain
+    const t = Clipper.makePath([4748932818, -23578113538, -3129393671, -35034508648, 1654977405, -36206664564]);
+    const q = Clipper.makePath([-37415879889, 51928432191, -147238353879, -107771683778,
+      -83358307491, -151700673374, 26464166499, 7999442595]);
+    const box = (left: number, top: number, right: number, bottom: number): Path64 =>
+      Clipper.makePath([left, top, right, top, right, bottom, left, bottom]);
+    // two bars on the left that the sweep chains Q's nesting through
+    const bar1 = box(-200000000000, -160000000000, -199999999990, -107771683778);
+    const bar2 = box(-300000000000, -170000000000, -299999999990, -107771683778);
+    // the same second bar reaching down to Q's lowest point, so it is placed before Q
+    const longBar2 = box(-300000000000, -170000000000, -299999999990, 51928432191);
+    // a frame whose hole holds everything else
+    const frame = box(-500000000000, -500000000000, 500000000000, 500000000000);
+    const frameHole = box(-400000000000, 400000000000, 400000000000, -400000000000);
+    // a small box between T and Q when T closes
+    const gapBox = box(0, -36206664570, 16, -36206664560);
+    // a square beyond 2^44 that shares no scanline with T and Q
+    const far = box(0, 2 ** 45, 16, 2 ** 45 + 16);
+    // two legs left of Q that join above it, after Q closes against the right leg
+    const fork = Clipper.makePath([-1000000000000, -200000000000, -999999999904, -200000000000,
+      -999999999904, 200000000000, -999999999936, 200000000000, -999999999936, -175000000000, -999999999968,
+      -175000000000, -999999999968, 200000000000, -1000000000000, 200000000000]);
+
+    const check = (subject: Paths64, framed: boolean, count: number): void => {
+      const tree = runTree(ClipType.Union, FillRule.NonZero, subject, [q]);
+      let rings: PolyTree64 | PolyPath64 = tree;
+      if (framed) {
+        expect(tree.count).toBe(1);
+        expect(tree.child(0).count).toBe(1);
+        rings = tree.child(0).child(0);
+      }
+      expect(rings.count).toBe(count);
+      for (let i = 0; i < rings.count; i++) expect(rings.child(i).count).toBe(0);
+    };
+
+    check([t], false, 2);
+    check([t, bar1, bar2], false, 4);
+    check([t, bar1, bar2, frame, frameHole], true, 4);
+    check([t, bar1, longBar2, frame, frameHole], true, 4);
+    check([t, gapBox], false, 3);
+    check([t, far], false, 3);
+    check([t, fork], false, 3);
+  });
+});
+
 describe('pointInPolygon2x', () => {
   // the doubled-point test must agree with pointInPolygon run on a doubled polygon
   test('agrees with pointInPolygon on a doubled polygon', () => {

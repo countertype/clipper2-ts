@@ -336,6 +336,13 @@ export class OutRec {
   public isOpen: boolean = false;
   public splits: number[] | null = null;
   public recursiveSplit: OutRec | null = null;
+  // the sweep's type for a ring it closed, until a split or redirect makes it stale
+  public isSweepRing: boolean = false;
+  public isSweepOuter: boolean = false;
+  // placed where the sweep nests it, so rings the sweep put beside it can share its parent
+  public nestsAsSweep: boolean = false;
+  // joined into its owner before closing, so the sweep nests rings beside it as beside its owner
+  public isJoined: boolean = false;
   // Lazily built during PolyTree nesting; only valid once pts is stable.
   public pipIndex: StripeIndex | null = null;
   // Cleaned copy of pts for the containment fallback; same lifetime as pipIndex.
@@ -741,6 +748,9 @@ export class ClipperBase {
   // does not pass to setZ; collected only while a crossing is processed with a Z callback
   private collectCrossingOps: boolean = false;
   private readonly crossingOps: OutPt[] = [];
+  // y ranges of input that the sweep crosses without the active edge list emptying,
+  // sorted by top and built on first use: [top, bottom, 1 if small else 0] per band
+  private readonly sweepBands: number[] = [];
 
   public preserveCollinear: boolean = true;
   public reverseSolution: boolean = false;
@@ -953,6 +963,7 @@ private static topX(ae: Active, currentY: number): number {
     this.horzJoinList.length = 0;
     this.collectCrossingOps = false;
     this.crossingOps.length = 0;
+    this.sweepBands.length = 0;
   }
 
   public clear(): void {
@@ -1686,6 +1697,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       op2b.next = op1b;
 
       if (or1 === or2) { // 'join' is really a split
+        or1.isSweepRing = false;
         const or2New = this.newOutRec();
         or2New.pts = op1b;
         this.fixOutRecPts(or2New);
@@ -1716,6 +1728,9 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
           or2New.owner = or1;
         }
       } else {
+        if (!or2.isSweepRing || or1.isSweepOuter !== or2.isSweepOuter) or1.isSweepRing = false;
+        // the sweep's side tests against or2 say nothing about or1, so a chain through or2 must stop
+        or2.isSweepRing = false;
         or2.pts = null;
         if (this.usingPolytree) {
           this.setOwner(or2, or1);
@@ -3005,6 +3020,8 @@ private addLocalMaxPoly(ae1: Active, ae2: Active, pt: Point64): OutPt | null {
 
       if (this.usingPolytree) {
         const e = ClipperBase.getPrevHotEdge(ae1);
+        outrec.isSweepRing = true;
+        outrec.isSweepOuter = ClipperBase.isFront(ae1);
         if (e === null) {
           outrec.owner = null;
         } else {
@@ -3043,6 +3060,7 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
   //precondition1: new_owner is never null
   while (newOwner.owner !== null && newOwner.owner.pts === null) {
     newOwner.owner = newOwner.owner.owner;
+    newOwner.isSweepRing = false;
   }
 
   //make sure that outrec isn't an owner of newOwner
@@ -3052,6 +3070,7 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
   }
   if (tmp !== null) {
     newOwner.owner = outrec.owner;
+    newOwner.isSweepRing = false;
   }
   outrec.owner = newOwner;
 }
@@ -3100,6 +3119,7 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
     ae2.outrec!.backEdge = null;
     ae2.outrec!.pts = null;
     this.setOwner(ae2.outrec!, ae1.outrec!);
+    ae2.outrec!.isJoined = !ae2.outrec!.isOpen;
 
     if (ClipperBase.isOpenEnd(ae1)) {
       ae2.outrec!.pts = ae1.outrec!.pts;
@@ -3260,24 +3280,146 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
 
     if (outrec.polypath !== null || Rect64Utils.isEmpty(outrec.bounds)) return;
 
+    let sweepOwner: OutRec | null = outrec.isSweepRing ? outrec.owner : null;
+    while (sweepOwner !== null && sweepOwner.isJoined) sweepOwner = sweepOwner.owner;
+
+    let sweepChain = outrec.isSweepRing;
+    let chainEnd: OutRec | null = null;
+
     while (outrec.owner !== null) {
-      if (outrec.owner.splits !== null && 
-        this.checkSplitOwner(outrec, outrec.owner.splits)) break; 
+      if (outrec.owner.splits !== null &&
+        this.checkSplitOwner(outrec, outrec.owner.splits)) break;
       if (outrec.owner.pts !== null && this.checkBounds(outrec.owner) &&
         // Fast reject: a container must contain the child's bounds.
         this.containsRect(outrec.owner.bounds, outrec.bounds) &&
-        this.path1InsideOwner(outrec.pts!, outrec.owner)) break;
+        this.path1InsideOwner(outrec.pts!, outrec.owner)) {
+        chainEnd = outrec.owner;
+        break;
+      }
+      sweepChain = sweepChain && ClipperBase.isSweepSibling(outrec.owner, outrec);
       outrec.owner = outrec.owner.owner;
     }
 
+    if (outrec.owner !== null && outrec.owner.polypath === null) {
+      this.recursiveCheckOwners(outrec.owner, polypath);
+    }
+
+    // the chain ends at the root or inside a ring of the other type, as the sweep has it if that ring nests so
+    outrec.nestsAsSweep = sweepChain && (outrec.owner === null || (outrec.owner === chainEnd &&
+      chainEnd.isSweepRing && chainEnd.isSweepOuter !== outrec.isSweepOuter && chainEnd.nestsAsSweep));
+
+    // past same-type siblings, the ring the climb accepts is the one the sweep puts the ring beside
+    if (sweepChain && chainEnd !== null && chainEnd.isSweepRing &&
+      chainEnd.isSweepOuter === outrec.isSweepOuter) sweepOwner = chainEnd;
+
+    if (sweepOwner !== null) this.checkSweepOwner(outrec, sweepOwner, polypath);
+
     if (outrec.owner !== null) {
-      if (outrec.owner.polypath === null) {
-        this.recursiveCheckOwners(outrec.owner, polypath);
-      }
-      outrec.polypath = outrec.owner.polypath!.addChild(outrec.path); 
+      outrec.polypath = outrec.owner.polypath!.addChild(outrec.path);
     } else {
       outrec.polypath = polypath.addChild(outrec.path);
     }
+  }
+
+  // An unplaced sibling keeps its sweep owner, and one placed as the sweep has it holds the parent the sweep gives it,
+  // so a sibling of the ring's sweep type adds no nesting level, and nor does a ring joined into its owner
+  private static isSweepSibling(owner: OutRec, outrec: OutRec): boolean {
+    return (owner.isSweepRing && owner.isSweepOuter === outrec.isSweepOuter &&
+      (owner.polypath === null || owner.nestsAsSweep)) || owner.isJoined;
+  }
+
+  // A vertex near the boundary can change sides after rounding
+  private hasVertexClearlyOn(op1: OutPt, op2: OutPt, side: PointInPolygonResult): boolean {
+    const k = 2;
+    const p = { x: 0, y: 0 };
+    let op = op1;
+    do {
+      const x = op.pt.x;
+      const y = op.pt.y;
+      if (this.pointInOpPolygon(op.pt, op2) === side) {
+        let clear = true;
+        for (let i = 0; i < 4 && clear; i++) {
+          p.x = (i & 1) === 0 ? x - k : x + k;
+          p.y = i < 2 ? y - k : y + k;
+          clear = this.pointInOpPolygon(p, op2) === side;
+        }
+        if (clear) return true;
+      }
+      op = op.next!;
+    } while (op !== op1);
+    return false;
+  }
+
+  // Beyond 2^44 the sweep's rounding has nested rings where they don't lie. Only edges in the ring's band can share a
+  // scanline with it, so input elsewhere can't change where the sweep closes it
+  private isInputSmall(outrec: OutRec): boolean {
+    const limit = 17592186044416; // 2^44
+    const bands = this.sweepBands;
+
+    if (bands.length === 0) {
+      const all: number[][] = [];
+      for (const lm of this.minimaList) {
+        let v = lm.vertex;
+        let top = v.pt.y;
+        let bottom = v.pt.y;
+        let small = true;
+        do {
+          if (v.pt.y < top) top = v.pt.y;
+          if (v.pt.y > bottom) bottom = v.pt.y;
+          small = small && Math.abs(v.pt.x) <= limit && Math.abs(v.pt.y) <= limit;
+          v = v.next!;
+        } while ((v.flags & VertexFlags.LocalMin) === VertexFlags.None);
+        // the edge into the next minimum spans up to it
+        if (v.pt.y > bottom) bottom = v.pt.y;
+        all.push([top, bottom, small ? 1 : 0]);
+      }
+      all.sort((a, b) => a[0] - b[0]);
+
+      for (const band of all) {
+        const n = bands.length;
+        if (n > 0 && band[0] <= bands[n - 2]) {
+          if (band[1] > bands[n - 2]) bands[n - 2] = band[1];
+          if (band[2] === 0) bands[n - 1] = 0;
+        } else {
+          bands.push(band[0], band[1], band[2]);
+        }
+      }
+    }
+
+    // the last band whose top is not below the ring's top
+    let lo = 0;
+    let hi = bands.length / 3;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (outrec.bounds.top < bands[mid * 3]) hi = mid; else lo = mid + 1;
+    }
+    return lo > 0 && bands[(lo - 1) * 3 + 2] === 1;
+  }
+
+  // At a ring's close the region right of the previous hot edge is the ring's exterior, which settles containment
+  // exactly where vertex tests can't, as when the rings overlap by under a unit
+  private checkSweepOwner(outrec: OutRec, sweepOwner: OutRec, polypath: PolyPathBase): void {
+    if (!sweepOwner.isSweepRing) return;
+
+    // an owner the sweep left unowned goes to the root unchanged, so it nests as the sweep has it before it's placed
+    const atRoot = sweepOwner.polypath === null && sweepOwner.owner === null && this.checkBounds(sweepOwner);
+    if (!atRoot && (sweepOwner.polypath === null || !sweepOwner.nestsAsSweep)) return;
+
+    const inside = sweepOwner.isSweepOuter !== outrec.isSweepOuter;
+    const expected = inside ? sweepOwner : sweepOwner.owner;
+
+    if (outrec.owner !== expected) {
+      if ((!inside && outrec.owner !== sweepOwner) || !this.isInputSmall(outrec) ||
+        this.hasVertexClearlyOn(outrec.pts!, sweepOwner.pts!,
+          inside ? PointInPolygonResult.IsOutside : PointInPolygonResult.IsInside)) return;
+
+      outrec.owner = expected;
+      if (expected !== null && expected.polypath === null) {
+        this.recursiveCheckOwners(expected, polypath);
+      }
+    }
+
+    outrec.nestsAsSweep = true;
   }
 
   protected cleanCollinear(outrec: OutRec | null): void {
@@ -3384,6 +3526,7 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
 
   const doubleArea2 = this.areaTriangle(ip, splitOp.pt, splitOp.next!.pt);
   const absDoubleArea2 = doubleArea2 < B0 ? -doubleArea2 : doubleArea2;
+  outrec.isSweepRing = false;
 
   // de-link splitOp and splitOp.next from the path
   // while inserting the intersection point
@@ -3557,6 +3700,7 @@ private checkSplitOwner(outrec: OutRec, splits: number[]): boolean {
 
       if (!this.isValidOwner(outrec, split)) { // split is owned by outrec (#957)
         split.owner = outrec.owner;
+        split.isSweepRing = false;
       }
 
       outrec.owner = split; // found in split
