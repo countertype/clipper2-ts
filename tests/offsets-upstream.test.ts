@@ -3,7 +3,7 @@
 // Ported from PolyClipping/Clipper2 CPP/Tests/TestOffsets.cpp, with its inputs and
 // expected values. The test names give the upstream test and issue.
 import { describe, test, expect } from 'vitest';
-import { Clipper, ClipperOffset, JoinType, EndType, type Path64, type Paths64, type PathsD } from '../src';
+import { Clipper, ClipperOffset, InternalClipper, JoinType, EndType, PointInPolygonResult, type Path64, type Paths64, type PathsD } from '../src';
 
 interface Pt { x: number; y: number }
 
@@ -431,6 +431,26 @@ describe('offset tests ported from upstream TestOffsets.cpp', () => {
     // adding this single-point path must not change how the triangle is offset
     const solution2 = Clipper.inflatePaths([subject1, [{ x: 0, y: 20 }]], 2, JoinType.Miter, EndType.Polygon);
     expect(Math.abs(Clipper.areaPaths(solution2))).toBe(122 + 16); // the point becomes a separate 4x4 square
+  });
+
+  test('TestOffsetsNearReversedConcaveJoins', () => {
+    // shrinking a needle far past its width must leave nothing, whatever its tip joins add
+    const needle: Paths64 = [Clipper.makePath([0,0, 100,0, 50,1])];
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Bevel, EndType.Polygon)).toEqual([]);
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Miter, EndType.Polygon, 200)).toEqual([]);
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Round, EndType.Polygon, 2, 10000)).toEqual([]);
+
+    // growing an outer far past the width of its needle-shaped hole must close the hole
+    const needleHole: Paths64 = [
+      Clipper.makePath([-50000,-50000, 50000,-50000, 50000,50000, -50000,50000]),
+      Clipper.makePath([0,-1000, 0,-999, 25,-1000]),
+    ];
+    expect(Clipper.inflatePaths(needleHole, 10000, JoinType.Bevel, EndType.Polygon)).toHaveLength(1);
+
+    // an exact reversal is not concave, so it keeps its round cap
+    const flat = Clipper.inflatePaths([Clipper.makePath([6,8, 9,12, 0,0])], 10, JoinType.Round, EndType.Polygon);
+    expect(flat).toHaveLength(1);
+    expect(InternalClipper.pointInPolygon({ x: 12, y: 16 }, flat[0])).toBe(PointInPolygonResult.IsInside);
   });
 
   test('TestOffsetsShrinkingNearlyFlatJoins (upstream #20)', () => {

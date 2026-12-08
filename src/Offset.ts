@@ -926,7 +926,12 @@ export class ClipperOffset {
       return;
     }
 
-    if (cosA > -0.999 && (sinA * this.groupDelta < 0)) { // test for concavity first (#593)
+    // A closed path loops at near reversals too, as no join type reliably cancels an over-shrunk tip's inverted copy.
+    // There its points give the turn, since at an exact reversal the normals' cross product can take either sign.
+    const concave = cosA > -0.999 ? sinA * this.groupDelta < 0 : group.endType === EndType.Polygon &&
+      InternalClipper.crossProductSign(path[k], path[j], path[j + 1 === path.length ? 0 : j + 1]) * this.groupDelta < 0;
+
+    if (concave) { // test for concavity first (#593)
       // is concave
       // by far the simplest way to construct concave joins, especially those joining very 
       // short segments, is to insert 3 points that produce negative regions. These regions 
