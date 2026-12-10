@@ -209,6 +209,7 @@ function crossProductSign(pt1: Point64, pt2: Point64, pt3: Point64): number {
 
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) ||
       !Number.isSafeInteger(c) || !Number.isSafeInteger(d)) {
+    if (haveSafeCoords(pt1, pt2, pt3)) return crossProductSignBig(pt1, pt2, pt3);
     const prod1 = a * b;
     const prod2 = c * d;
     return (prod1 > prod2) ? 1 : (prod1 < prod2) ? -1 : 0;
@@ -219,6 +220,21 @@ function crossProductSign(pt1: Point64, pt2: Point64, pt3: Point64): number {
 
   if (bigProd1 === bigProd2) return 0;
   return (bigProd1 > bigProd2) ? 1 : -1;
+}
+
+function haveSafeCoords(pt1: Point64, pt2: Point64, pt3: Point64): boolean {
+  return Number.isSafeInteger(pt1.x) && Number.isSafeInteger(pt1.y) &&
+    Number.isSafeInteger(pt2.x) && Number.isSafeInteger(pt2.y) &&
+    Number.isSafeInteger(pt3.x) && Number.isSafeInteger(pt3.y);
+}
+
+// The cross product's sign taken from the coordinates themselves, which must be safe integers.
+// Their differences round once they pass the safe integer limit, so those are taken in BigInt too.
+function crossProductSignBig(pt1: Point64, pt2: Point64, pt3: Point64): number {
+  const x2 = BigInt(pt2.x), y2 = BigInt(pt2.y);
+  const prod1 = (x2 - BigInt(pt1.x)) * (BigInt(pt3.y) - y2);
+  const prod2 = (y2 - BigInt(pt1.y)) * (BigInt(pt3.x) - x2);
+  return (prod1 > prod2) ? 1 : (prod1 < prod2) ? -1 : 0;
 }
 
 function checkPrecision(precision: number): void {
@@ -288,6 +304,20 @@ function isCollinear(pt1: Point64, sharedPt: Point64, pt2: Point64): boolean {
   const b = pt2.y - sharedPt.y;
   const c = sharedPt.y - pt1.y;
   const d = pt2.x - sharedPt.x;
+  if (Math.abs(a) < maxDeltaForSafeProduct && Math.abs(b) < maxDeltaForSafeProduct &&
+    Math.abs(c) < maxDeltaForSafeProduct && Math.abs(d) < maxDeltaForSafeProduct) {
+    return a * b === c * d;
+  }
+  return isCollinearLarge(pt1, sharedPt, pt2, a, b, c, d);
+}
+
+function isCollinearLarge(pt1: Point64, sharedPt: Point64, pt2: Point64,
+  a: number, b: number, c: number, d: number): boolean {
+  // a difference past the safe integer limit is rounded, so the products are taken from the coordinates
+  if ((!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || !Number.isSafeInteger(c) || !Number.isSafeInteger(d)) &&
+    haveSafeCoords(pt1, sharedPt, pt2)) {
+    return crossProductSignBig(pt1, sharedPt, pt2) === 0;
+  }
   // When checking for collinearity with very large coordinate values
   // then ProductsAreEqual is more accurate than using CrossProduct.
   return productsAreEqual(a, b, c, d);

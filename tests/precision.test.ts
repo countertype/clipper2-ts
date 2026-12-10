@@ -104,6 +104,21 @@ describe('InternalClipper precision with large safe integers', () => {
     expect(InternalClipper.crossProductSign(pt1, pt2, pt3)).toBe(sign);
   });
 
+  test('crossProductSign and isCollinear are exact when a difference passes the safe integer limit', () => {
+    // the x difference is 2^53 + 3, which rounds to the y difference of 2^53 + 4
+    const pt1: Point64 = { x: -(2 ** 52 + 1), y: -(2 ** 52) };
+    const pt2: Point64 = { x: 2 ** 52 + 2, y: 2 ** 52 + 4 };
+    const pt3: Point64 = { x: pt2.x - 1, y: pt2.y - 1 };
+    expect(InternalClipper.crossProductSign(pt1, pt2, pt3)).toBe(1);
+    expect(InternalClipper.crossProductSign(pt3, pt2, pt1)).toBe(-1);
+    expect(InternalClipper.isCollinear(pt1, pt2, pt3)).toBe(false);
+
+    const onLine: Point64 = { x: -(2 ** 52), y: -(2 ** 52) };
+    const far: Point64 = { x: 2 ** 52 + 4, y: 2 ** 52 + 4 };
+    expect(InternalClipper.crossProductSign(onLine, far, { x: 7, y: 7 })).toBe(0);
+    expect(InternalClipper.isCollinear(onLine, far, { x: 7, y: 7 })).toBe(true);
+  });
+
   test('dotProductSign matches BigInt for large deltas', () => {
     const lon = 360_000_000;
     const lat = 180_000_000;
