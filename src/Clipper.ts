@@ -1044,10 +1044,15 @@ export function ellipse(center: Point64, radiusX: number, radiusY: number = 0, s
 }
 
 export function ellipseD(center: PointD, radiusX: number, radiusY: number = 0, steps: number = 0): PathD {
-  if (radiusX <= 0) return [];
   if (radiusY <= 0) radiusY = radiusX;
+  // as with a radius of zero, a radius that isn't finite gives no ellipse
+  if (!(radiusX > 0 && Number.isFinite(radiusX) && Number.isFinite(radiusY))) return [];
+
   if (steps <= 2) {
-    steps = Math.trunc(Math.PI * Math.sqrt((radiusX + radiusY) / 2)); // truncated, as in C++
+    // a half unit of accuracy needs this many steps, and a circle needing more than maxArcSteps can't be built
+    const needed = Math.PI * Math.sqrt((radiusX + radiusY) / 2);
+    if (!(needed <= InternalClipper.maxArcSteps)) return [];
+    steps = Math.trunc(needed); // truncated, as in C++
     if (steps < 3) steps = 3; // TS: C++ has no minimum
   }
 

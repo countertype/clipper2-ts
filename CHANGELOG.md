@@ -2,6 +2,22 @@
 
 All changes to this project will be documented in this file
 
+## [3.0.0-1]
+
+### Changed
+
+- `Offset`: an offset that cannot be computed throws a `RangeError` where it returned a wrong or empty result. This covers a delta, from `execute` or the delta callback, that is not finite or passes `Number.MAX_SAFE_INTEGER`, an input coordinate past that limit, and an offset whose points pass it, as a large delta or miter limit can make them. Upstream reports these through an error code (PolyClipping/Clipper2 [c8b37bbf](https://github.com/PolyClipping/Clipper2/commit/c8b37bbf), [fadce86d](https://github.com/PolyClipping/Clipper2/commit/fadce86d), [ab864280](https://github.com/PolyClipping/Clipper2/commit/ab864280))
+- `Offset`: an arc that needs more than 2^31 - 1 steps, as a very fine arc tolerance on a very large delta can ask for, throws a `RangeError` (PolyClipping/Clipper2 [f013e6fc](https://github.com/PolyClipping/Clipper2/commit/f013e6fc))
+- `ellipse`, `ellipseD`: a radius that is not finite gives an empty path, and so does a default step count past 2^31 - 1. `ellipse` also gives an empty path when its points would pass `Number.MAX_SAFE_INTEGER` (PolyClipping/Clipper2 [e9c83394](https://github.com/PolyClipping/Clipper2/commit/e9c83394))
+
+### Fixed
+
+- `Core`: `crossProductSign` and `isCollinear` are exact when two coordinates lie more than `Number.MAX_SAFE_INTEGER` apart, where the rounded difference could give the wrong answer
+- `Engine`: two edges are joined at a vertex only if they are collinear there, so `xor` of a thin triangle with itself is empty and `intersect` returns it (PolyClipping/Clipper2 [c9ed35b8](https://github.com/PolyClipping/Clipper2/commit/c9ed35b8), [#22](https://github.com/PolyClipping/Clipper2/issues/22))
+- `Engine`: joining two output rings across a filled region keeps the corner where they meet (PolyClipping/Clipper2 [fcf1d60d](https://github.com/PolyClipping/Clipper2/commit/fcf1d60d))
+- `Engine`: a `PolyTree` keeps a ring inside its owner when a split off that owner was discarded (PolyClipping/Clipper2 [6c75d9d8](https://github.com/PolyClipping/Clipper2/commit/6c75d9d8))
+- `Offset`: a closed path's nearly reversed concave corner gets the concave join, so a needle shrunk past its width leaves nothing and a needle-shaped hole closes (PolyClipping/Clipper2 [6e30b242](https://github.com/PolyClipping/Clipper2/commit/6e30b242))
+
 ## [3.0.0]
 
 ### Removed

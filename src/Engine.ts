@@ -343,6 +343,8 @@ export class OutRec {
   public nestsAsSweep: boolean = false;
   // joined into its owner before closing, so the sweep nests rings beside it as beside its owner
   public isJoined: boolean = false;
+  // emptied other than by a join, so its owner doesn't stand in for it
+  public isDisposed: boolean = false;
   // Lazily built during PolyTree nesting; only valid once pts is stable.
   public pipIndex: StripeIndex | null = null;
   // Cleaned copy of pts for the containment fallback; same lifetime as pipIndex.
@@ -2594,17 +2596,33 @@ protected newOutRec(): OutRec {
       if (this.perpendicDistFromLineSqrdGreaterThan(pt, prev.bot, prev.top, 1, 4)) return; // > 0.25
     }
     if (!InternalClipper.isCollinear(ae.top, pt, prev.top)) return;
+    this.joinEdges(ae, prev, ae, pt);
+  }
 
-    if (ae.outrec!.idx === prev.outrec!.idx) {
-      const op = this.addLocalMaxPoly(prev, ae, pt);
-      if (this.collectCrossingOps && op !== null) this.crossingOps.push(op);
-    } else if (ae.outrec!.idx < prev.outrec!.idx) {
-      this.joinOutrecPaths(ae, prev);
-    } else {
-      this.joinOutrecPaths(prev, ae);
+  // Joins left and right, neighbours in the AEL, at pt, for the join check on ae.
+  // Kept out of the join checks so that they stay small enough to inline.
+  private joinEdges(ae: Active, left: Active, right: Active, pt: Point64): void {
+    // pt is exact at ae's own vertex, where a rounded x match can hide a gap between the edges
+    const other = ae === left ? right : left;
+    if (pt.x === ae.bot.x && pt.y === ae.bot.y &&
+      !InternalClipper.isCollinear(other.bot, pt, other.top)) return;
+
+    // when the region between the edges is filled, it ends at pt, and linking their ends without pt would cut it off
+    if (left.outrec !== right.outrec && ClipperBase.isFront(left)) {
+      const op = this.addOutPt(ae, pt);
+      if (this.collectCrossingOps) this.crossingOps.push(op);
     }
-    prev.joinWith = JoinWith.Right;
-    ae.joinWith = JoinWith.Left;
+
+    if (left.outrec!.idx === right.outrec!.idx) {
+      const op = this.addLocalMaxPoly(left, right, pt);
+      if (this.collectCrossingOps && op !== null) this.crossingOps.push(op);
+    } else if (left.outrec!.idx < right.outrec!.idx) {
+      this.joinOutrecPaths(left, right);
+    } else {
+      this.joinOutrecPaths(right, left);
+    }
+    left.joinWith = JoinWith.Right;
+    right.joinWith = JoinWith.Left;
   }
 
   private checkJoinRight(ae: Active, pt: Point64, checkCurrX: boolean = false): void {
@@ -2622,17 +2640,7 @@ protected newOutRec(): OutRec {
       if (this.perpendicDistFromLineSqrdGreaterThan(pt, next.bot, next.top, 7, 20)) return; // > 0.35
     }
     if (!InternalClipper.isCollinear(ae.top, pt, next.top)) return;
-
-    if (ae.outrec!.idx === next.outrec!.idx) {
-      const op = this.addLocalMaxPoly(ae, next, pt);
-      if (this.collectCrossingOps && op !== null) this.crossingOps.push(op);
-    } else if (ae.outrec!.idx < next.outrec!.idx) {
-      this.joinOutrecPaths(ae, next);
-    } else {
-      this.joinOutrecPaths(next, ae);
-    }
-    ae.joinWith = JoinWith.Right;
-    next.joinWith = JoinWith.Left;
+    this.joinEdges(ae, ae, next, pt);
   }
 
   // true when the squared distance of pt from the line exceeds limitNum / limitDen
@@ -3285,16 +3293,21 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
 
     let sweepChain = outrec.isSweepRing;
     let chainEnd: OutRec | null = null;
+    // a disposed split leads past its source to the source's owner, so the search skips that owner. Once the ring lies
+    // in an owner's bounds but not inside it, the two may overlap by under a unit, and from there nothing is skipped
+    let skipDisposed = true;
 
     while (outrec.owner !== null) {
-      if (outrec.owner.splits !== null &&
-        this.checkSplitOwner(outrec, outrec.owner.splits)) break;
+      if (outrec.owner.splits !== null && this.checkSplitOwner(outrec, outrec.owner.splits,
+        skipDisposed ? this.getRealOutRec(outrec.owner.owner) : null)) break;
       if (outrec.owner.pts !== null && this.checkBounds(outrec.owner) &&
         // Fast reject: a container must contain the child's bounds.
-        this.containsRect(outrec.owner.bounds, outrec.bounds) &&
-        this.path1InsideOwner(outrec.pts!, outrec.owner)) {
-        chainEnd = outrec.owner;
-        break;
+        this.containsRect(outrec.owner.bounds, outrec.bounds)) {
+        if (this.path1InsideOwner(outrec.pts!, outrec.owner)) {
+          chainEnd = outrec.owner;
+          break;
+        }
+        skipDisposed = false;
       }
       sweepChain = sweepChain && ClipperBase.isSweepSibling(outrec.owner, outrec);
       outrec.owner = outrec.owner.owner;
@@ -3429,6 +3442,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
 
     if (!this.isValidClosedPath(outrec.pts)) {
       outrec.pts = null;
+      outrec.isDisposed = true;
       return;
     }
 
@@ -3449,6 +3463,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
         op2 = this.disposeOutPt(op2!);
         if (!this.isValidClosedPath(op2)) {
           outrec.pts = null;
+          outrec.isDisposed = true;
           return;
         }
         startOp = op2!;
@@ -3521,6 +3536,7 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
   
   if (absDoubleArea1 < B4) { // area < 2
     outrec.pts = null;
+    outrec.isDisposed = true;
     return;
   }
 
@@ -3678,7 +3694,7 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
       rec.top >= rect.top && rec.bottom <= rect.bottom;
   }
 
-private checkSplitOwner(outrec: OutRec, splits: number[]): boolean {
+private checkSplitOwner(outrec: OutRec, splits: number[], skipOwner: OutRec | null): boolean {
   // nb: use indexing (not an iterator) in case 'splits' is modified inside this loop (#1029)
   for (let i = 0; i < splits.length; i++) {
     let split: OutRec | null = this.outrecList[splits[i]];
@@ -3686,13 +3702,16 @@ private checkSplitOwner(outrec: OutRec, splits: number[]): boolean {
       // emptied OutRecs can reference each other through their splits
       if (split.recursiveSplit === outrec) continue;
       split.recursiveSplit = outrec;
-      if (this.checkSplitOwner(outrec, split.splits)) return true; // #942
+      if (this.checkSplitOwner(outrec, split.splits, skipOwner)) return true; // #942
     }
+    const disposed = split.isDisposed;
     split = this.getRealOutRec(split);
-    if (split === null || split === outrec || split.recursiveSplit === outrec) continue;
+    // a disposed split leads on to its source's owner, which is no piece of the source
+    if (split === null || split === outrec || (disposed && split === skipOwner) ||
+      split.recursiveSplit === outrec) continue;
     split.recursiveSplit = outrec; // #599
-    
-    if (split.splits !== null && this.checkSplitOwner(outrec, split.splits)) return true;
+
+    if (split.splits !== null && this.checkSplitOwner(outrec, split.splits, skipOwner)) return true;
 
       if (!this.checkBounds(split) ||
           !this.containsRect(split.bounds, outrec.bounds) ||

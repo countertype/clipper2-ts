@@ -151,6 +151,8 @@ const IC_defaultMinimumEdgeLength = 0.1;
 const IC_maxCoordForSafeAreaProduct = Math.floor(maxDeltaForSafeProduct / 2);
 // Bound for |a|,|b|,|c|,|d| so cross^2 and denom stay safe
 const IC_maxCoordForSafeCrossSq = Math.floor(Math.sqrt(Math.sqrt(maxSafeInteger / 4)));
+// the most steps an arc or an ellipse can have, which is what an int holds in C++
+const IC_maxArcSteps = 2147483647;
 
 // --- public functions (module-level for direct internal calls) ---
 
@@ -207,6 +209,7 @@ function crossProductSign(pt1: Point64, pt2: Point64, pt3: Point64): number {
 
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) ||
       !Number.isSafeInteger(c) || !Number.isSafeInteger(d)) {
+    if (haveSafeCoords(pt1, pt2, pt3)) return crossProductSignBig(pt1, pt2, pt3);
     const prod1 = a * b;
     const prod2 = c * d;
     return (prod1 > prod2) ? 1 : (prod1 < prod2) ? -1 : 0;
@@ -217,6 +220,21 @@ function crossProductSign(pt1: Point64, pt2: Point64, pt3: Point64): number {
 
   if (bigProd1 === bigProd2) return 0;
   return (bigProd1 > bigProd2) ? 1 : -1;
+}
+
+function haveSafeCoords(pt1: Point64, pt2: Point64, pt3: Point64): boolean {
+  return Number.isSafeInteger(pt1.x) && Number.isSafeInteger(pt1.y) &&
+    Number.isSafeInteger(pt2.x) && Number.isSafeInteger(pt2.y) &&
+    Number.isSafeInteger(pt3.x) && Number.isSafeInteger(pt3.y);
+}
+
+// The cross product's sign taken from the coordinates themselves, which must be safe integers.
+// Their differences round once they pass the safe integer limit, so those are taken in BigInt too.
+function crossProductSignBig(pt1: Point64, pt2: Point64, pt3: Point64): number {
+  const x2 = BigInt(pt2.x), y2 = BigInt(pt2.y);
+  const prod1 = (x2 - BigInt(pt1.x)) * (BigInt(pt3.y) - y2);
+  const prod2 = (y2 - BigInt(pt1.y)) * (BigInt(pt3.x) - x2);
+  return (prod1 > prod2) ? 1 : (prod1 < prod2) ? -1 : 0;
 }
 
 function checkPrecision(precision: number): void {
@@ -286,6 +304,20 @@ function isCollinear(pt1: Point64, sharedPt: Point64, pt2: Point64): boolean {
   const b = pt2.y - sharedPt.y;
   const c = sharedPt.y - pt1.y;
   const d = pt2.x - sharedPt.x;
+  if (Math.abs(a) < maxDeltaForSafeProduct && Math.abs(b) < maxDeltaForSafeProduct &&
+    Math.abs(c) < maxDeltaForSafeProduct && Math.abs(d) < maxDeltaForSafeProduct) {
+    return a * b === c * d;
+  }
+  return isCollinearLarge(pt1, sharedPt, pt2, a, b, c, d);
+}
+
+function isCollinearLarge(pt1: Point64, sharedPt: Point64, pt2: Point64,
+  a: number, b: number, c: number, d: number): boolean {
+  // a difference past the safe integer limit is rounded, so the products are taken from the coordinates
+  if ((!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || !Number.isSafeInteger(c) || !Number.isSafeInteger(d)) &&
+    haveSafeCoords(pt1, sharedPt, pt2)) {
+    return crossProductSignBig(pt1, sharedPt, pt2) === 0;
+  }
   // When checking for collinearity with very large coordinate values
   // then ProductsAreEqual is more accurate than using CrossProduct.
   return productsAreEqual(a, b, c, d);
@@ -825,9 +857,14 @@ export function stripDuplicates64(path: Path64, isClosedPath: boolean): Path64 {
 }
 
 export function ellipse64(center: Point64, radiusX: number, radiusY: number = 0, steps: number = 0): Path64 {
-  if (radiusX <= 0) return [];
   if (radiusY <= 0) radiusY = radiusX;
+  // as with a radius of zero, a radius that isn't finite gives no ellipse
+  if (!(radiusX > 0 && Number.isFinite(radiusX) && Number.isFinite(radiusY))) return [];
+  // nor does one whose points would not be finite or would pass the safe integer limit
+  if (!(Math.abs(center.x) + radiusX <= maxSafeInteger && Math.abs(center.y) + radiusY <= maxSafeInteger)) return [];
+
   if (steps <= 2) {
+    // (within the coordinate range this stays far below maxArcSteps)
     steps = Math.trunc(Math.PI * Math.sqrt((radiusX + radiusY) / 2)); // truncated, as in C++
     if (steps < 3) steps = 3; // TS: C++ has no minimum
   }
@@ -878,6 +915,7 @@ export const InternalClipper = {
   defaultMinimumEdgeLength: IC_defaultMinimumEdgeLength,
   maxCoordForSafeAreaProduct: IC_maxCoordForSafeAreaProduct,
   maxCoordForSafeCrossSq: IC_maxCoordForSafeCrossSq,
+  maxArcSteps: IC_maxArcSteps,
   maxSafeCoordinateForScale,
   checkSafeScaleValue,
   ensureSafeInteger,

@@ -1,6 +1,6 @@
 // Comprehensive Polygon Clipping Tests
 import { describe, test, expect } from 'vitest';
-import { Clipper64, ClipperD, ClipType, FillRule, Paths64, PathsD, Clipper, ClipperOffset, PolyTree64, InternalClipper } from '../src';
+import { Clipper64, ClipperD, ClipType, FillRule, Paths64, PathsD, Clipper, ClipperOffset, PolyTree64, InternalClipper, PointInPolygonResult } from '../src';
 import { TestDataParser } from './test-data-parser';
 
 describe('Comprehensive Polygon Clipping Tests', () => {
@@ -503,7 +503,7 @@ describe('sweep details that differed from upstream', () => {
     const solution: Paths64 = [];
     c.execute(ClipType.Union, FillRule.EvenOdd, solution);
     expect(solution.map(p => p.map(q => [q.x, q.y])))
-      .toEqual([[[2,0],[2,1],[3,1],[2,2],[2,1],[0,2],[1,1],[0,0]]]);
+      .toEqual([[[2,0],[2,1],[3,1],[2,2],[2,1],[1,1],[1,2],[0,2],[1,1],[0,0]]]);
   });
 
   test('a clipper run inside a Z callback does not disturb the one that called it', () => {
@@ -549,5 +549,24 @@ describe('degenerate input to the clipper', () => {
     const pt = Clipper.midPoint({ x: -1, y: -1 }, { x: 0, y: 0 });
     expect(isNegativeZero(pt.x) || isNegativeZero(pt.y)).toBe(false);
     expect(pt).toEqual({ x: 0, y: 0 });
+  });
+});
+
+describe('joins at a crossing, ported from upstream TestPolygons.cpp', () => {
+  test('TestDifferenceKeepsCornerWhereRingsJoin', () => {
+    // the edges into 10,6 bound one filled region but belong to different output rings when they are joined near
+    // 14,8. The ring must keep the corner at 10,6, and not run straight from 68,35 to 239,97
+    const subject: Paths64 = [Clipper.makePath([239,97, 10,6, 148,76]), Clipper.makePath([93,48, 86,44, 0,3, 19,17])];
+    const clip: Paths64 = [Clipper.makePath([92,48, 56,48, 6,0])];
+    const solution = Clipper.difference(subject, clip, FillRule.Negative);
+    expect(solution).toHaveLength(1);
+    expect(InternalClipper.pointInPolygon({ x: 107, y: 47 }, solution[0])).toBe(PointInPolygonResult.IsInside);
+  });
+
+  test('TestSelfClipKeepsConvergingEdges (upstream #22)', () => {
+    // the edges from 1,4 and 1,2 meet at 0,0 and lie half a unit apart at y = 2, where rounding gives them one x
+    const subject: Paths64 = [Clipper.makePath([0,0, 1,4, 1,2])];
+    expect(Math.abs(Clipper.areaPaths(Clipper.intersect(subject, subject, FillRule.NonZero)))).toBe(1);
+    expect(Clipper.xor(subject, subject, FillRule.NonZero)).toEqual([]);
   });
 });

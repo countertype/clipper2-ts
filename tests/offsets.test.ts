@@ -416,9 +416,8 @@ describe('Polygon Offset Tests', () => {
     test('narrow notch does not extend past delta', () => {
       const chevron = Clipper.makePath([19900,0, 100000,-1750, 20000,0, 100000,1750]);
       expectPathNear(Clipper.inflatePaths([chevron], 10000, JoinType.Miter, EndType.Polygon), [
-        109865,-8036, 110216,-8029, 110041,0, 110216,8029, 109865,8036,
-        109779,11966, 15150,9899, 10000,10000, 10000,9786, 9900,9784,
-        9900,-9784, 10000,-9786, 10000,-10000, 15150,-9899, 109779,-11966
+        109865,-8037, 110216,-8029, 110041,0, 110216,8029, 109865,8037,
+        109779,11966, 9900,9784, 9900,-9784, 109779,-11966
       ]);
     });
 
@@ -429,12 +428,12 @@ describe('Polygon Offset Tests', () => {
       ]);
     });
   });
-  test('every join type offsets a square whose result passes the safe integer limit', () => {
-    // the square join used to throw here where the others did not
+  test('every join type refuses a square whose offset passes the safe integer limit', () => {
     const o = Number.MAX_SAFE_INTEGER - 1004;
     const square: Paths64 = [[{ x: o, y: o }, { x: o + 1000, y: o }, { x: o + 1000, y: o + 1000 }, { x: o, y: o + 1000 }]];
     for (const joinType of [JoinType.Miter, JoinType.Square, JoinType.Round, JoinType.Bevel]) {
-      expect(Clipper.inflatePaths(square, 10, joinType, EndType.Polygon)).toHaveLength(1);
+      expect(() => Clipper.inflatePaths(square, 10, joinType, EndType.Polygon)).toThrow(RangeError);
+      expect(Clipper.inflatePaths(square, -10, joinType, EndType.Polygon)).toHaveLength(1);
     }
   });
   test('a coordinate that is not a finite number is refused, whatever the join or end type', () => {
