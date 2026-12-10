@@ -333,11 +333,11 @@ class Group {
     this.inPaths = [];
     for (const path of paths) {
       const stripped = ClipperOffset.stripDuplicates(path, isJoined);
-      // TS: a coordinate that is not a finite number has no offset, and is refused here
-      // so that every join and end type refuses it alike
+      // TS: a coordinate that is not finite, or that passes the safe integer limit, has no exact offset,
+      // and is refused here so that every join and end type refuses it alike
       for (const pt of stripped) {
-        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
-          throw new RangeError("ClipperOffset: path coordinates must be finite numbers");
+        if (!(Math.abs(pt.x) <= Number.MAX_SAFE_INTEGER && Math.abs(pt.y) <= Number.MAX_SAFE_INTEGER)) {
+          throw new RangeError("ClipperOffset: path coordinates must be finite and within Number.MAX_SAFE_INTEGER");
         }
       }
       // the offset code assumes every path has at least one vertex
@@ -604,7 +604,42 @@ export class ClipperOffset {
     c.zCallback = this.ZCB;
   }
 
+  // TS: a failed offset throws, where C++ sets an error code, and leaves its solution empty
+  private fail(message: string): never {
+    this.solution.length = 0;
+    throw new RangeError(message);
+  }
+
+  // a delta that isn't finite, or that passes the safe integer limit, has no offset
+  private checkDelta(delta: number): void {
+    if (!(Math.abs(delta) <= Number.MAX_SAFE_INTEGER)) {
+      this.fail("ClipperOffset: delta must be finite and within Number.MAX_SAFE_INTEGER");
+    }
+  }
+
+  // an arc needing more steps than maxArcSteps can't be built, so the offset fails
+  private checkArcSteps(steps: number): number {
+    if (!(steps <= InternalClipper.maxArcSteps)) this.fail("ClipperOffset: the arc tolerance asks for too many steps");
+    return steps;
+  }
+
+  // the unions that tidy an offset need its points within the safe integer limit,
+  // which a large delta or miter can carry them past
+  private checkCoordRange(paths: Paths64, from: number): void {
+    for (let i = from; i < paths.length; i++) {
+      const path = paths[i];
+      for (let j = 0; j < path.length; j++) {
+        const pt = path[j];
+        if (!(Math.abs(pt.x) <= Number.MAX_SAFE_INTEGER && Math.abs(pt.y) <= Number.MAX_SAFE_INTEGER)) {
+          this.fail("ClipperOffset: the offset passes Number.MAX_SAFE_INTEGER");
+        }
+      }
+    }
+  }
+
   private keepGrownRegions(): void {
+    this.checkCoordRange(this.solution, this.solution.length - 1);
+
     // growth is always wound positively, so a positive union removes the eroded regions
     const c = new Clipper64();
     this.initClipper(c);
@@ -615,6 +650,7 @@ export class ClipperOffset {
   }
 
   private executeInternal(delta: number): void {
+    this.checkDelta(delta);
     if (this.groupList.length === 0) return;
     this.setGroupOrientations();
 
@@ -644,6 +680,9 @@ export class ClipperOffset {
       for (const group of this.groupList) {
         this.doGroupOffset(group);
       }
+
+      // an insignificant delta only copies the input, which its group has checked
+      this.checkCoordRange(this.solution, 0);
     }
 
     if (this.solution.length > 0) {
@@ -867,6 +906,7 @@ export class ClipperOffset {
     // so the arc steps need recalculating for *every* vertex.
     if (this.deltaCallback !== null) this.setArcSteps(this.groupDelta);
 
+    const steps = this.checkArcSteps(Math.ceil(this.stepsPerRad * Math.abs(angle)));
     const pt = path[j];
     const ptz = (pt.z || 0);
     let offsetVec: PointD = { x: this.normals[k].x * this.groupDelta, y: this.normals[k].y * this.groupDelta };
@@ -877,8 +917,7 @@ export class ClipperOffset {
       y: InternalClipper.roundAwayFromZero(pt.y + offsetVec.y),
       z: ptz
     });
-    
-    const steps = Math.ceil(this.stepsPerRad * Math.abs(angle));
+
     for (let i = 1; i < steps; i++) { // ie 1 less than steps
       offsetVec = {
         x: offsetVec.x * this.stepCos - this.stepSin * offsetVec.y,
@@ -919,6 +958,7 @@ export class ClipperOffset {
 
     if (this.deltaCallback !== null) {
       this.groupDelta = this.deltaCallback(path, this.normals, j, k);
+      this.checkDelta(this.groupDelta);
       if (group.pathsReversed) this.groupDelta = -this.groupDelta;
     }
     if (Math.abs(this.groupDelta) <= ClipperOffset.Tolerance) {
@@ -1054,6 +1094,7 @@ export class ClipperOffset {
 
     if (this.deltaCallback !== null) {
       this.groupDelta = this.deltaCallback(path, this.normals, 0, 0);
+      this.checkDelta(this.groupDelta);
     }
 
     // do the line start cap
@@ -1087,6 +1128,7 @@ export class ClipperOffset {
 
     if (this.deltaCallback !== null) {
       this.groupDelta = this.deltaCallback(path, this.normals, highI, highI);
+      this.checkDelta(this.groupDelta);
     }
     
     // do the line end cap
@@ -1149,6 +1191,7 @@ export class ClipperOffset {
 
         if (this.deltaCallback !== null) {
           pointDelta = this.deltaCallback(pathIn, this.normals, 0, 0);
+          this.checkDelta(pointDelta);
           this.groupDelta = group.pathsReversed ? -pointDelta : pointDelta;
         }
 
@@ -1159,8 +1202,11 @@ export class ClipperOffset {
         if (group.joinType === JoinType.Round) {
           // doRound may have left the arc steps of another path's delta
           if (this.deltaCallback !== null) this.setArcSteps(this.groupDelta);
-          const steps = Math.ceil(this.stepsPerRad * 2 * Math.PI);
+          // a point's circle is held to the limit doRound sets for an arc
+          const steps = this.checkArcSteps(Math.ceil(this.stepsPerRad * 2 * Math.PI));
           this.pathOut = ClipperOffset.ellipse(pt, Math.abs(this.groupDelta), Math.abs(this.groupDelta), steps);
+          // ellipse returns nothing for a circle that passes the safe integer limit
+          if (this.pathOut.length === 0) this.fail("ClipperOffset: the offset passes Number.MAX_SAFE_INTEGER");
           if (ptz !== 0) for (let i = 0; i < this.pathOut.length; i++) this.pathOut[i].z = ptz;
         } else {
           const d = Math.ceil(Math.abs(this.groupDelta));

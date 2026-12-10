@@ -151,6 +151,8 @@ const IC_defaultMinimumEdgeLength = 0.1;
 const IC_maxCoordForSafeAreaProduct = Math.floor(maxDeltaForSafeProduct / 2);
 // Bound for |a|,|b|,|c|,|d| so cross^2 and denom stay safe
 const IC_maxCoordForSafeCrossSq = Math.floor(Math.sqrt(Math.sqrt(maxSafeInteger / 4)));
+// the most steps an arc or an ellipse can have, which is what an int holds in C++
+const IC_maxArcSteps = 2147483647;
 
 // --- public functions (module-level for direct internal calls) ---
 
@@ -825,9 +827,14 @@ export function stripDuplicates64(path: Path64, isClosedPath: boolean): Path64 {
 }
 
 export function ellipse64(center: Point64, radiusX: number, radiusY: number = 0, steps: number = 0): Path64 {
-  if (radiusX <= 0) return [];
   if (radiusY <= 0) radiusY = radiusX;
+  // as with a radius of zero, a radius that isn't finite gives no ellipse
+  if (!(radiusX > 0 && Number.isFinite(radiusX) && Number.isFinite(radiusY))) return [];
+  // nor does one whose points would not be finite or would pass the safe integer limit
+  if (!(Math.abs(center.x) + radiusX <= maxSafeInteger && Math.abs(center.y) + radiusY <= maxSafeInteger)) return [];
+
   if (steps <= 2) {
+    // (within the coordinate range this stays far below maxArcSteps)
     steps = Math.trunc(Math.PI * Math.sqrt((radiusX + radiusY) / 2)); // truncated, as in C++
     if (steps < 3) steps = 3; // TS: C++ has no minimum
   }
@@ -878,6 +885,7 @@ export const InternalClipper = {
   defaultMinimumEdgeLength: IC_defaultMinimumEdgeLength,
   maxCoordForSafeAreaProduct: IC_maxCoordForSafeAreaProduct,
   maxCoordForSafeCrossSq: IC_maxCoordForSafeCrossSq,
+  maxArcSteps: IC_maxArcSteps,
   maxSafeCoordinateForScale,
   checkSafeScaleValue,
   ensureSafeInteger,

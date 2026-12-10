@@ -453,6 +453,104 @@ describe('offset tests ported from upstream TestOffsets.cpp', () => {
     expect(InternalClipper.pointInPolygon({ x: 12, y: 16 }, flat[0])).toBe(PointInPolygonResult.IsInside);
   });
 
+  // The out of range tests are adapted: the coordinate limit here is Number.MAX_SAFE_INTEGER where upstream's is 2^61
+  // and a failure throws a RangeError where upstream sets range_error_i.
+
+  test('TestOffsetsArcStepsOutOfRange', () => {
+    // so tight an arc tolerance on so large a delta needs more arc steps than an int holds
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+
+    for (const paths of [square, point]) {
+      const co = new ClipperOffset(2, 2 ** -26);
+      co.addPaths(paths, JoinType.Round, EndType.Polygon);
+      const solution: Paths64 = [];
+      expect(() => co.execute(2 ** 33, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    }
+  });
+
+  test('TestOffsetsDeltaOutOfRange', () => {
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    const line: Paths64 = [Clipper.makePath([0,0, 1000,0])];
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+    type DeltaCallback = (path: Path64, norms: unknown, j: number, k: number) => number;
+
+    const expectRangeError = (paths: Paths64, endType: EndType, cb: DeltaCallback | null, delta: number): void => {
+      const co = new ClipperOffset();
+      co.addPaths(paths, JoinType.Miter, endType);
+      const solution: Paths64 = [];
+      expect(() => cb ? co.executeWithCallback(cb, solution) : co.execute(delta, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    };
+
+    // every delta entry point must report the same range error
+    for (const delta of [2 ** 53, -(2 ** 53), Infinity, -Infinity, NaN]) {
+      expectRangeError(square, EndType.Polygon, null, delta);
+      expectRangeError(square, EndType.Polygon, () => delta, delta);
+      expectRangeError(line, EndType.Butt, (_p, _n, j) => j ? 10 : delta, delta);
+      expectRangeError(line, EndType.Butt, (_p, _n, j) => j ? delta : 10, delta);
+      expectRangeError(point, EndType.Polygon, () => delta, delta);
+    }
+
+    // a delta in range with a large miter limit can still carry points past the limit
+    for (const [triangle, miterLimit] of [[[0,-1, 8,0, 0,1], 9], [[-12,0, 12,0, 0,5], 6]] as [number[], number][]) {
+      const co = new ClipperOffset(miterLimit);
+      co.addPaths([Clipper.makePath(triangle)], JoinType.Miter, EndType.Polygon);
+      const solution: Paths64 = [];
+      expect(() => co.execute(2 ** 52, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    }
+  });
+
+  test('TestOffsetsDeltaCallbackStopsAfterError', () => {
+    // once a delta fails, neither the rest of its path, its end cap nor the other paths ask again
+    const paths: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000]), [{ x: 2000, y: 0 }]];
+    let calls = 0;
+    const co = new ClipperOffset();
+    co.addPaths(paths, JoinType.Miter, EndType.Butt);
+    const solution: Paths64 = [];
+    expect(() => co.executeWithCallback((_p, _n, j) => {
+      ++calls;
+      return j === 1 ? NaN : 10;
+    }, solution)).toThrow(RangeError);
+    expect(solution).toEqual([]);
+    expect(calls).toBe(2);
+  });
+
+  test('TestOffsetsEllipseStepsOutOfRange', () => {
+    // at half a unit of accuracy, a circle of radius 2^60 needs 3.4e9 steps
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 60)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 2 ** 60)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, Infinity, 0, 4)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, NaN)).toEqual([]);
+
+    // an integral ellipse's points must lie within the coordinate range
+    expect(Clipper.ellipse({ x: 1023, y: 0 }, 2 ** 53 - 1023, 1, 4)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 53, 1, 4)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 53 - 256, 1, 4)).toHaveLength(4);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 1, 2 ** 53, 4)).toEqual([]);
+
+    expect(Clipper.ellipse({ x: NaN, y: 0 }, 10)).toEqual([]);
+
+    // a point's circle that passes the limit fails the offset
+    // (upstream's case of a point's circle with too many steps needs a delta beyond the limit here)
+    expect(() => Clipper.inflatePaths([[{ x: 2 ** 52, y: 0 }]], 2 ** 52, JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+  });
+
+  test('TestOffsetsInputOutOfRange', () => {
+    // input beyond the limit fails, even a point that a negative delta leaves out
+    const co = new ClipperOffset();
+    expect(() => co.addPaths([[{ x: 2 ** 53 + 1000, y: 0 }]], JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+    expect(() => Clipper.inflatePaths([[{ x: 2 ** 53 + 1000, y: 0 }]], -16, JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+
+    // input at the limit is offset when the result stays within it
+    const o = Number.MAX_SAFE_INTEGER;
+    const square: Paths64 = [[{ x: o - 1000, y: 0 }, { x: o, y: 0 }, { x: o, y: 1000 }, { x: o - 1000, y: 1000 }]];
+    expect(Clipper.inflatePaths(square, -10, JoinType.Miter, EndType.Polygon)).toHaveLength(1);
+    expect(Clipper.areaPaths(Clipper.inflatePaths(square, 0.25, JoinType.Miter, EndType.Polygon))).toBe(1000000);
+  });
+
   test('TestOffsetsShrinkingNearlyFlatJoins (upstream #20)', () => {
     // a circle of radius 25000 with 111 vertices, so each offset tip lies within a unit of the other offset line
     const circle: Path64 = [];
