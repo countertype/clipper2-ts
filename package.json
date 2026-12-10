@@ -1,6 +1,6 @@
 {
   "name": "clipper2-ts",
-  "version": "3.0.0",
+  "version": "3.0.0-1",
   "description": "TypeScript port of Clipper2 polygon clipping, boolean operations, and offsetting library",
   "type": "module",
   "main": "dist/index.js",
