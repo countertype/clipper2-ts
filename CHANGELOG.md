@@ -8,7 +8,7 @@ All changes to this project will be documented in this file
 
 - `Offset`: an offset that cannot be computed throws a `RangeError` where it returned a wrong or empty result. This covers a delta, from `execute` or the delta callback, that is not finite or passes `Number.MAX_SAFE_INTEGER`, an input coordinate past that limit, and an offset whose points pass it, as a large delta or miter limit can make them. Upstream reports these through an error code (PolyClipping/Clipper2 [c8b37bbf](https://github.com/PolyClipping/Clipper2/commit/c8b37bbf), [fadce86d](https://github.com/PolyClipping/Clipper2/commit/fadce86d), [ab864280](https://github.com/PolyClipping/Clipper2/commit/ab864280))
 - `Offset`: an arc that needs more than 2^31 - 1 steps, as a very fine arc tolerance on a very large delta can ask for, throws a `RangeError` (PolyClipping/Clipper2 [f013e6fc](https://github.com/PolyClipping/Clipper2/commit/f013e6fc))
-- `ellipse`, `ellipseD`: a radius that is not finite gives an empty path, and so does a default step count past 2^31 - 1. `ellipse` also gives an empty path when its points would pass `Number.MAX_SAFE_INTEGER` (PolyClipping/Clipper2 [e9c83394](https://github.com/PolyClipping/Clipper2/commit/e9c83394))
+- `ellipse`, `ellipseD`: a radius that is not finite gives an empty path. So does an `ellipseD` whose default step count would pass 2^31 - 1, and an `ellipse` whose centre is not finite or whose points would pass `Number.MAX_SAFE_INTEGER` (PolyClipping/Clipper2 [e9c83394](https://github.com/PolyClipping/Clipper2/commit/e9c83394))
 
 ### Fixed
 
