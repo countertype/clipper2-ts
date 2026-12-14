@@ -16,6 +16,8 @@ All changes to this project will be documented in this file
 - `Engine`: two edges are joined at a vertex only if they are collinear there, so `xor` of a thin triangle with itself is empty and `intersect` returns it (PolyClipping/Clipper2 [c9ed35b8](https://github.com/PolyClipping/Clipper2/commit/c9ed35b8), [#22](https://github.com/PolyClipping/Clipper2/issues/22))
 - `Engine`: joining two output rings across a filled region keeps the corner where they meet (PolyClipping/Clipper2 [fcf1d60d](https://github.com/PolyClipping/Clipper2/commit/fcf1d60d))
 - `Engine`: a `PolyTree` keeps a ring inside its owner when a split off that owner was discarded (PolyClipping/Clipper2 [6c75d9d8](https://github.com/PolyClipping/Clipper2/commit/6c75d9d8))
+- `Engine`, `Clipper`: deeply nested input no longer overflows the call stack. Building a `PolyTree` from thousands of rings nested inside each other or from a long row of bridged holes, `PolyTree` `area` and `toString`, `polyTreeToPaths64`, `polyTreeToPathsD` and `ramerDouglasPeucker` now loop where they recursed (PolyClipping/Clipper2 [94eaf22b](https://github.com/PolyClipping/Clipper2/commit/94eaf22b), [#23](https://github.com/PolyClipping/Clipper2/issues/23))
+- `ramerDouglasPeucker`, `ramerDouglasPeuckerD`: a `NaN` tolerance no longer hangs on a path with a collinear point (PolyClipping/Clipper2 [94eaf22b](https://github.com/PolyClipping/Clipper2/commit/94eaf22b))
 - `Offset`: a closed path's nearly reversed concave corner gets the concave join, so a needle shrunk past its width leaves nothing and a needle-shaped hole closes (PolyClipping/Clipper2 [6e30b242](https://github.com/PolyClipping/Clipper2/commit/6e30b242))
 
 ## [3.0.0]

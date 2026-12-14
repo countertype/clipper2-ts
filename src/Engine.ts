@@ -584,34 +584,75 @@ export abstract class PolyPathBase {
     this.children.length = 0;
   }
 
-  protected toStringInternal(idx: number, level: number): string {
-    let result = "";
+  // A PolyTree nests as deep as its input does, so the walks over one keep their path down the tree in arrays instead
+  // of recursing once per level
+
+  // Adds each child's subtree total to its parent's running sum in child order, as a recursive sum would, so the
+  // result is the same double
+  protected static subtreeArea<T extends PolyPathBase>(root: T, areaOf: (node: T) => number): number {
+    if (root.children.length === 0) return areaOf(root);
+
+    const nodes: PolyPathBase[] = [root];
+    const next: number[] = [0];
+    const sums: number[] = [areaOf(root)];
+
+    for (;;) {
+      const top = nodes.length - 1;
+      const node = nodes[top];
+
+      if (next[top] < node.children.length) {
+        const child = node.children[next[top]++];
+        nodes.push(child);
+        next.push(0);
+        sums.push(areaOf(child as T));
+        continue;
+      }
+
+      const sum = sums[top];
+      if (top === 0) return sum;
+      nodes.pop();
+      next.pop();
+      sums.pop();
+      sums[top - 1] += sum;
+    }
+  }
+
+  private describe(idx: number, level: number): string {
     const padding = "  ".repeat(level);
     const plural = this.children.length === 1 ? "" : "s";
-    
-    if ((level & 1) === 0) {
-      result += `${padding}+- hole (${idx}) contains ${this.children.length} nested polygon${plural}.\n`;
-    } else {
-      result += `${padding}+- polygon (${idx}) contains ${this.children.length} hole${plural}.\n`;
-    }
-    
-    for (let i = 0; i < this.count; i++) {
-      if (this.children[i].count > 0) {
-        result += this.children[i].toStringInternal(i, level + 1);
-      }
-    }
-    return result;
+
+    return (level & 1) === 0 ?
+      `${padding}+- hole (${idx}) contains ${this.children.length} nested polygon${plural}.\n` :
+      `${padding}+- polygon (${idx}) contains ${this.children.length} hole${plural}.\n`;
   }
 
   public toString(): string {
     if (this.level > 0) return ""; // only accept tree root
     const plural = this.children.length === 1 ? "" : "s";
     let result = `Polytree with ${this.children.length} polygon${plural}.\n`;
-    for (let i = 0; i < this.count; i++) {
-      if (this.children[i].count > 0) {
-        result += this.children[i].toStringInternal(i, 1);
+    const nodes: PolyPathBase[] = [this];
+    const next: number[] = [0];
+
+    while (nodes.length > 0) {
+      const top = nodes.length - 1;
+      const node = nodes[top];
+
+      if (next[top] === node.children.length) {
+        nodes.pop();
+        next.pop();
+        continue;
       }
+
+      const idx = next[top]++;
+      const child = node.children[idx];
+      // a childless node has no line
+      if (child.children.length === 0) continue;
+
+      result += child.describe(idx, nodes.length);
+      nodes.push(child);
+      next.push(0);
     }
+
     return result + '\n';
   }
 }
@@ -642,11 +683,7 @@ export class PolyPath64 extends PolyPathBase {
   }
 
   public area(): number {
-    let result = this.polygon === null ? 0 : Clipper.area(this.polygon);
-    for (const child of this.children) {
-      result += (child as PolyPath64).area();
-    }
-    return result;
+    return PolyPathBase.subtreeArea<PolyPath64>(this, node => node.polygon === null ? 0 : Clipper.area(node.polygon));
   }
 }
 
@@ -687,11 +724,7 @@ export class PolyPathD extends PolyPathBase {
   }
 
   public area(): number {
-    let result = this.polygon === null ? 0 : Clipper.areaD(this.polygon);
-    for (const child of this.children) {
-      result += (child as PolyPathD).area();
-    }
-    return result;
+    return PolyPathBase.subtreeArea<PolyPathD>(this, node => node.polygon === null ? 0 : Clipper.areaD(node.polygon));
   }
 }
 
@@ -3288,6 +3321,45 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
 
     if (outrec.polypath !== null || Rect64Utils.isEmpty(outrec.bounds)) return;
 
+    this.climbOwners(outrec);
+    const sweepOwner = this.climbSweepOwner;
+    const chainEnd = this.climbChainEnd;
+    const sweepChain = this.climbSweepChain;
+
+    if (outrec.owner !== null && outrec.owner.polypath === null) this.placeOwners(outrec.owner, polypath);
+
+    this.placeOutRec(outrec, sweepOwner, chainEnd, sweepChain, polypath);
+  }
+
+  private placeOwners(start: OutRec, polypath: PolyPathBase): void {
+    // An owner is placed before the rings inside it, so the climbs of owners not yet placed come first, then their
+    // placements from the outermost in. That chain is as long as the input nests deep, so it's kept in an array
+    const owners: OutRec[] = [];
+    const sweepOwners: (OutRec | null)[] = [];
+    const chainEnds: (OutRec | null)[] = [];
+    const sweepChains: boolean[] = [];
+
+    for (let owner: OutRec | null = start;
+      owner !== null && owner.polypath === null && !Rect64Utils.isEmpty(owner.bounds); owner = owner.owner) {
+      this.climbOwners(owner);
+      owners.push(owner);
+      sweepOwners.push(this.climbSweepOwner);
+      chainEnds.push(this.climbChainEnd);
+      sweepChains.push(this.climbSweepChain);
+    }
+
+    for (let i = owners.length - 1; i >= 0; i--) {
+      this.placeOutRec(owners[i], sweepOwners[i], chainEnds[i], sweepChains[i], polypath);
+    }
+  }
+
+  // TS: the climb's results are left in these fields, where C++ returns a struct
+  private climbSweepOwner: OutRec | null = null;
+  private climbChainEnd: OutRec | null = null;
+  private climbSweepChain: boolean = false;
+
+  // a ring's owner search, whose results wait until its owner is in the tree
+  private climbOwners(outrec: OutRec): void {
     let sweepOwner: OutRec | null = outrec.isSweepRing ? outrec.owner : null;
     while (sweepOwner !== null && sweepOwner.isJoined) sweepOwner = sweepOwner.owner;
 
@@ -3313,10 +3385,13 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
       outrec.owner = outrec.owner.owner;
     }
 
-    if (outrec.owner !== null && outrec.owner.polypath === null) {
-      this.recursiveCheckOwners(outrec.owner, polypath);
-    }
+    this.climbSweepOwner = sweepOwner;
+    this.climbChainEnd = chainEnd;
+    this.climbSweepChain = sweepChain;
+  }
 
+  private placeOutRec(outrec: OutRec, sweepOwner: OutRec | null, chainEnd: OutRec | null, sweepChain: boolean,
+    polypath: PolyPathBase): void {
     // the chain ends at the root or inside a ring of the other type, as the sweep has it if that ring nests so
     outrec.nestsAsSweep = sweepChain && (outrec.owner === null || (outrec.owner === chainEnd &&
       chainEnd.isSweepRing && chainEnd.isSweepOuter !== outrec.isSweepOuter && chainEnd.nestsAsSweep));
@@ -3427,6 +3502,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
           inside ? PointInPolygonResult.IsOutside : PointInPolygonResult.IsInside)) return;
 
       outrec.owner = expected;
+      // only an unowned sweep owner can still be unplaced here, and placing it climbs and nests no further
       if (expected !== null && expected.polypath === null) {
         this.recursiveCheckOwners(expected, polypath);
       }
@@ -3694,28 +3770,78 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
       rec.top >= rect.top && rec.bottom <= rect.bottom;
   }
 
-private checkSplitOwner(outrec: OutRec, splits: number[], skipOwner: OutRec | null): boolean {
-  // nb: use indexing (not an iterator) in case 'splits' is modified inside this loop (#1029)
-  for (let i = 0; i < splits.length; i++) {
-    let split: OutRec | null = this.outrecList[splits[i]];
-    if (split.pts === null && split.splits !== null) {
-      // emptied OutRecs can reference each other through their splits
-      if (split.recursiveSplit === outrec) continue;
-      split.recursiveSplit = outrec;
-      if (this.checkSplitOwner(outrec, split.splits, skipOwner)) return true; // #942
-    }
-    const disposed = split.isDisposed;
-    split = this.getRealOutRec(split);
-    // a disposed split leads on to its source's owner, which is no piece of the source
-    if (split === null || split === outrec || (disposed && split === skipOwner) ||
-      split.recursiveSplit === outrec) continue;
-    split.recursiveSplit = outrec; // #599
+  private checkSplitOwner(outrec: OutRec, splits: number[], skipOwner: OutRec | null): boolean {
+    // A split's own splits are searched before it is. A row of holes split off one after another chains them as deep
+    // as the row is long, so the searches waiting on a nested one are kept in a list instead of on the call stack
+    let waiting: SplitSearch | null = null;
+    let idx = 0;
+    let split: OutRec = outrec;
+    let step = SplitStep.Next;
 
-    if (split.splits !== null && this.checkSplitOwner(outrec, split.splits, skipOwner)) return true;
+    for (;;) {
+      if (step === SplitStep.Next) {
+        // nb: use indexing (not an iterator) in case 'splits' is modified inside this loop (#1029)
+        if (idx >= splits.length) {
+          if (waiting === null) return false;
+
+          splits = waiting.splits;
+          idx = waiting.idx;
+          split = waiting.split;
+          step = waiting.step;
+          waiting = waiting.prev;
+          continue;
+        }
+
+        split = this.outrecList[splits[idx]];
+        step = SplitStep.Real;
+
+        if (split.pts === null && split.splits !== null) {
+          // emptied OutRecs can reference each other through their splits
+          if (split.recursiveSplit === outrec) {
+            ++idx;
+            step = SplitStep.Next;
+            continue;
+          }
+
+          split.recursiveSplit = outrec;
+          waiting = { splits, idx, split, step, prev: waiting }; // #942
+          splits = split.splits;
+          idx = 0;
+          step = SplitStep.Next;
+          continue;
+        }
+      }
+
+      if (step === SplitStep.Real) {
+        const disposed = split.isDisposed;
+        const real = this.getRealOutRec(split);
+
+        // a disposed split leads on to its source's owner, which is no piece of the source
+        if (real === null || real === outrec || (disposed && real === skipOwner) || real.recursiveSplit === outrec) {
+          ++idx;
+          step = SplitStep.Next;
+          continue;
+        }
+
+        real.recursiveSplit = outrec; // #599
+        split = real;
+        step = SplitStep.Contains;
+
+        if (real.splits !== null) {
+          waiting = { splits, idx, split, step, prev: waiting };
+          splits = real.splits;
+          idx = 0;
+          step = SplitStep.Next;
+          continue;
+        }
+      }
+
+      ++idx;
+      step = SplitStep.Next;
 
       if (!this.checkBounds(split) ||
-          !this.containsRect(split.bounds, outrec.bounds) ||
-          !this.path1InsideOwner(outrec.pts!, split)) continue;
+        !this.containsRect(split.bounds, outrec.bounds) ||
+        !this.path1InsideOwner(outrec.pts!, split)) continue;
 
       if (!this.isValidOwner(outrec, split)) { // split is owned by outrec (#957)
         split.owner = outrec.owner;
@@ -3725,8 +3851,18 @@ private checkSplitOwner(outrec: OutRec, splits: number[], skipOwner: OutRec | nu
       outrec.owner = split; // found in split
       return true;
     }
-    return false;
   }
+}
+
+// where a search of a split list resumes: at its next split, at that split's real ring, or at the containment test
+const enum SplitStep { Next, Real, Contains }
+
+interface SplitSearch {
+  splits: number[];
+  idx: number;
+  split: OutRec;
+  step: SplitStep;
+  prev: SplitSearch | null;
 }
 
 export class Clipper64 extends ClipperBase {
