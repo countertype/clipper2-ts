@@ -345,6 +345,9 @@ export class OutRec {
   public isJoined: boolean = false;
   // emptied other than by a join, so its owner doesn't stand in for it
   public isDisposed: boolean = false;
+  // TS: some point of the ring is off an edge that put it there, as a rounded crossing is. A ring without one lies
+  // exactly on input edges, so a very small triangle of it is a region of the input and is kept
+  public hasRoundedPt: boolean = false;
   // Lazily built during PolyTree nesting; only valid once pts is stable.
   public pipIndex: StripeIndex | null = null;
   // Cleaned copy of pts for the containment fallback; same lifetime as pipIndex.
@@ -1734,6 +1737,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       if (or1 === or2) { // 'join' is really a split
         or1.isSweepRing = false;
         const or2New = this.newOutRec();
+        or2New.hasRoundedPt = or1.hasRoundedPt;
         or2New.pts = op1b;
         this.fixOutRecPts(or2New);
 
@@ -1767,6 +1771,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
         // the sweep's side tests against or2 say nothing about or1, so a chain through or2 must stop
         or2.isSweepRing = false;
         or2.pts = null;
+        if (or2.hasRoundedPt) or1.hasRoundedPt = true;
         if (this.usingPolytree) {
           this.setOwner(or2, or1);
           this.moveSplits(or2, or1);
@@ -2640,6 +2645,8 @@ protected newOutRec(): OutRec {
     if (pt.x === ae.bot.x && pt.y === ae.bot.y &&
       !InternalClipper.isCollinear(other.bot, pt, other.top)) return;
 
+    this.noteRoundedPt(left, right, pt);
+
     // when the region between the edges is filled, it ends at pt, and linking their ends without pt would cut it off
     if (left.outrec !== right.outrec && ClipperBase.isFront(left)) {
       const op = this.addOutPt(ae, pt);
@@ -2838,6 +2845,9 @@ protected newOutRec(): OutRec {
 
     // NOW PROCESS THE INTERSECTION ...
 
+    // the edges' rings all take pt, and so does a ring started below
+    this.noteRoundedPt(ae1, ae2, pt);
+
     // if both edges are 'hot' ...
     if (ClipperBase.isHotEdge(ae1) && ClipperBase.isHotEdge(ae2)) {
       if ((oldE1WindCount !== 0 && oldE1WindCount !== 1) || (oldE2WindCount !== 0 && oldE2WindCount !== 1) ||
@@ -2851,6 +2861,7 @@ protected newOutRec(): OutRec {
         resultOp = this.addLocalMaxPoly(ae1, ae2, pt);
         if (resultOp) this.setZ(ae1, ae2, resultOp);
         const op2 = this.addLocalMinPoly(ae1, ae2, pt);
+        this.noteRoundedPt(ae1, ae2, pt);
         this.setZ(ae1, ae2, op2);
       } else {
         // can't treat as maxima & minima
@@ -2921,7 +2932,20 @@ protected newOutRec(): OutRec {
         }
         if (resultOp) this.setZ(ae1, ae2, resultOp);
       }
+
+      this.noteRoundedPt(ae1, ae2, pt);
     }
+  }
+
+  // TS: marks the two edges' rings when pt, which they take as a point of both edges, isn't exactly on both.
+  // Called wherever a ring takes a point other than its edge's own vertex
+  private noteRoundedPt(ae1: Active, ae2: Active, pt: Point64): void {
+    const or1 = ae1.outrec;
+    const or2 = ae2.outrec;
+    if ((or1 === null || or1.hasRoundedPt) && (or2 === null || or2.hasRoundedPt)) return;
+    if (InternalClipper.isCollinear(ae1.bot, pt, ae1.top) && InternalClipper.isCollinear(ae2.bot, pt, ae2.top)) return;
+    if (or1 !== null) or1.hasRoundedPt = true;
+    if (or2 !== null) or2.hasRoundedPt = true;
   }
 
   private swapPositionsInAEL(ae1: Active, ae2: Active): void {
@@ -2987,10 +3011,12 @@ protected newOutRec(): OutRec {
       e.joinWith = JoinWith.None;
       e.nextInAEL!.joinWith = JoinWith.None;
       op = this.addLocalMinPoly(e, e.nextInAEL!, currPt, true);
+      this.noteRoundedPt(e, e.nextInAEL!, currPt);
     } else {
       e.joinWith = JoinWith.None;
       e.prevInAEL!.joinWith = JoinWith.None;
       op = this.addLocalMinPoly(e.prevInAEL!, e, currPt, true);
+      this.noteRoundedPt(e.prevInAEL!, e, currPt);
     }
     if (this.collectCrossingOps) this.crossingOps.push(op);
   }
@@ -3155,6 +3181,8 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
       }
     }
 
+    if (ae2.outrec!.hasRoundedPt) ae1.outrec!.hasRoundedPt = true;
+
     // after joining, the ae2.OutRec must contains no vertices ...
     ae2.outrec!.frontEdge = null;
     ae2.outrec!.backEdge = null;
@@ -3217,7 +3245,9 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
         ClipperBase.ptsReallyClose(op.pt, op.prev.pt));
   }
 
-  protected static buildPath(op: OutPt | null, reverse: boolean, isOpen: boolean, path: Path64): boolean {
+  // TS: keepSmall is set for a ring with no rounded point, whose very small triangle is a path like any other
+  protected static buildPath(op: OutPt | null, reverse: boolean, isOpen: boolean, path: Path64,
+    keepSmall: boolean = false): boolean {
     if (op === null || op.next === op || (!isOpen && op.next === op.prev)) return false;
     path.length = 0;
 
@@ -3246,7 +3276,7 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
       }
     }
 
-    return path.length !== 3 || isOpen || !ClipperBase.isVerySmallTriangle(op2);
+    return path.length !== 3 || isOpen || keepSmall || !ClipperBase.isVerySmallTriangle(op2);
   }
 
 protected buildPaths(solutionClosed: Paths64, solutionOpen: Paths64): boolean {
@@ -3269,7 +3299,7 @@ protected buildPaths(solutionClosed: Paths64, solutionOpen: Paths64): boolean {
       this.cleanCollinear(outrec);
       // closed paths should always return a Positive orientation
       // except when ReverseSolution == true
-      if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path)) {
+      if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path, !outrec.hasRoundedPt)) {
           solutionClosed.push(path);
         }
       }
@@ -3308,7 +3338,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
     if (!Rect64Utils.isEmpty(outrec.bounds)) return true;
     this.cleanCollinear(outrec);
     if (outrec.pts === null ||
-      !ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, outrec.path)) {
+      !ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, outrec.path, !outrec.hasRoundedPt)) {
         return false;
     }
     outrec.bounds = InternalClipper.getBounds(outrec.path);
@@ -3516,7 +3546,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
     
     if (outrec === null || outrec.isOpen) return;
 
-    if (!this.isValidClosedPath(outrec.pts)) {
+    if (!this.isValidClosedPath(outrec.pts, outrec)) {
       outrec.pts = null;
       outrec.isDisposed = true;
       return;
@@ -3537,7 +3567,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
           outrec.pts = op2.prev;
         }
         op2 = this.disposeOutPt(op2!);
-        if (!this.isValidClosedPath(op2)) {
+        if (!this.isValidClosedPath(op2, outrec)) {
           outrec.pts = null;
           outrec.isDisposed = true;
           return;
@@ -3553,9 +3583,10 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
     this.fixSelfIntersects(outrec);
   }
 
-  private isValidClosedPath(op: OutPt | null): boolean {
+  // TS: a very small triangle is dropped as a leftover of rounding only when its ring has a rounded point
+  private isValidClosedPath(op: OutPt | null, outrec: OutRec): boolean {
     return op !== null && op.next !== op && op.next !== op.prev &&
-      !ClipperBase.isVerySmallTriangle(op);
+      (!outrec.hasRoundedPt || !ClipperBase.isVerySmallTriangle(op));
   }
 
   private disposeOutPt(op: OutPt): OutPt | null {
@@ -3619,6 +3650,8 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
   const doubleArea2 = this.areaTriangle(ip, splitOp.pt, splitOp.next!.pt);
   const absDoubleArea2 = doubleArea2 < B0 ? -doubleArea2 : doubleArea2;
   outrec.isSweepRing = false;
+  // ip is a rounded crossing, and both pieces take it
+  outrec.hasRoundedPt = true;
 
   // de-link splitOp and splitOp.next from the path
   // while inserting the intersection point
@@ -3646,6 +3679,7 @@ private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
       !ClipperBase.triangleInsidePath(prevOp, ip, splitOp.pt, splitOp.next!.pt)) return;
 
   const newOutRec = this.newOutRec();
+  newOutRec.hasRoundedPt = true;
   // A kept hole is owned by the remainder, so a PolyTree nests it under
   // that path instead of listing it as a top-level outer (TS fix-up to #1109).
   newOutRec.owner = isHoleOfRemainder ? outrec : outrec.owner;
@@ -3994,7 +4028,7 @@ export class ClipperD extends ClipperBase {
         this.cleanCollinear(outrec);
         // closed paths should always return a Positive orientation
         // except when ReverseSolution == true
-        if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path)) {
+        if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path, !outrec.hasRoundedPt)) {
           solutionClosed.push(this.scalePathDFromInt(path, this.invScale));
         }
       }

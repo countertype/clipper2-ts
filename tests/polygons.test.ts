@@ -53,6 +53,10 @@ describe('Comprehensive Polygon Clipping Tests', () => {
           expect(countDiff).toBeLessThanOrEqual(2);
         } else if (isInList(testNum, [23, 45, 87, 102, 111, 113, 191])) {
           expect(countDiff).toBeLessThanOrEqual(1);
+        } else if (testNum === 185) {
+          // TS: one more than the reference, which drops a very small triangular hole of the input
+          // (PolyClipping/Clipper2 #27)
+          expect(countDiff).toBe(1);
         } else {
           if (countDiff !== 0) {
             console.log(`\nTest ${testNum} FAILED: expected ${testCase.expectedCount}, got ${measuredCount}, diff ${countDiff}`);
