@@ -10,6 +10,10 @@ All changes to this project will be documented in this file
 - `Offset`: an arc that needs more than 2^31 - 1 steps, as a very fine arc tolerance on a very large delta can ask for, throws a `RangeError` (PolyClipping/Clipper2 [f013e6fc](https://github.com/PolyClipping/Clipper2/commit/f013e6fc))
 - `ellipse`, `ellipseD`: a radius that is not finite gives an empty path. So does an `ellipseD` whose default step count would pass 2^31 - 1, and an `ellipse` whose centre is not finite or whose points would pass `Number.MAX_SAFE_INTEGER` (PolyClipping/Clipper2 [e9c83394](https://github.com/PolyClipping/Clipper2/commit/e9c83394))
 
+### Performance
+
+- `Engine`: deeply nested rings and rings that split many times along horizontal edges clip 4 to 10 times faster at a few thousand rings. A new ring's owner is set without climbing the owner chain, the pairing of horizontal segments stops at the first segment past the current one's right end, and a `PolyTree` split rejects points outside the remaining ring's bounds (PolyClipping/Clipper2 [7f9b3ac6](https://github.com/PolyClipping/Clipper2/commit/7f9b3ac6))
+
 ### Fixed
 
 - `Core`: `crossProductSign` and `isCollinear` are exact when two coordinates lie more than `Number.MAX_SAFE_INTEGER` apart, where the rounded difference could give the wrong answer

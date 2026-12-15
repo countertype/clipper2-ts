@@ -1579,14 +1579,22 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
     this.horzSegList.sort(compareHorzSegments);
 
+    // The segments after hs1 stay sorted by left end until a join moves an hs2's leftOp to another x. While they do,
+    // once one starts at or past hs1's right end the rest do too
+    let sorted = true;
+
     for (let i = 0; i < k - 1; i++) {
       const hs1 = this.horzSegList[i];
       // for each HorzSegment, find others that overlap
       for (let j = i + 1; j < k; j++) {
         const hs2 = this.horzSegList[j];
-        if ((hs2.leftOp!.pt.x >= hs1.rightOp!.pt.x) || 
-          (hs2.leftToRight === hs1.leftToRight) ||
+        if (hs2.leftOp!.pt.x >= hs1.rightOp!.pt.x) {
+          if (sorted) break;
+          continue;
+        }
+        if ((hs2.leftToRight === hs1.leftToRight) ||
           (hs2.rightOp!.pt.x <= hs1.leftOp!.pt.x)) continue;
+        const hs2LeftX = hs2.leftOp!.pt.x;
         const currY = hs1.leftOp!.pt.y;
         if (hs1.leftToRight) {
           while (hs1.leftOp!.next!.pt.y === currY &&
@@ -1611,6 +1619,8 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
             this.duplicateOp(hs1.leftOp!, false));
           this.horzJoinList.push(join);
         }
+
+        sorted = sorted && hs2.leftOp!.pt.x === hs2LeftX;
       }
     }
   }
@@ -1723,6 +1733,10 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
   }
 
   private processHorzJoins(): void {
+    // A ring that splits off one piece after another leaves the long rest in or2New each time, then splits that again.
+    // Bounds taken while relabelling the rest spare walking it for each of the piece's points
+    let lastSplit: OutRec | null = null;
+
     for (const j of this.horzJoinList) {
       const or1 = this.getRealOutRec(j.op1!.outrec)!;
       const or2 = this.getRealOutRec(j.op2!.outrec)!;
@@ -1739,7 +1753,9 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
         const or2New = this.newOutRec();
         or2New.hasRoundedPt = or1.hasRoundedPt;
         or2New.pts = op1b;
-        this.fixOutRecPts(or2New);
+        let or2Bounds: Rect64 | null = null;
+        if (this.usingPolytree && or1 === lastSplit) or2Bounds = this.fixOutRecPtsGetBounds(or2New);
+        else this.fixOutRecPts(or2New);
 
         //if or1->pts has moved to or2 then update or1->pts!!
         if (or1.pts!.outrec === or2New) {
@@ -1748,7 +1764,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
         }
 
         if (this.usingPolytree) {
-          if (this.path1InsidePath2(or1.pts!, or2New.pts!)) {
+          if (this.path1InsidePath2(or1.pts!, or2New.pts!, undefined, null, or2Bounds)) {
             //swap or1's & or2's pts
             [or2New.pts, or1.pts] = [or1.pts, or2New.pts];
             this.fixOutRecPts(or1);
@@ -1763,6 +1779,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
           if (or1.splits === null) or1.splits = [];
           or1.splits.push(or2New.idx);
+          lastSplit = or2New;
         } else {
           or2New.owner = or1;
         }
@@ -1790,18 +1807,37 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
     } while (op !== outrec.pts);
   }
 
+  private fixOutRecPtsGetBounds(outrec: OutRec): Rect64 {
+    let op = outrec.pts!;
+    let left = op.pt.x, top = op.pt.y, right = left, bottom = top;
+    do {
+      op.outrec = outrec;
+      const x = op.pt.x, y = op.pt.y;
+      if (x < left) left = x; else if (x > right) right = x;
+      if (y < top) top = y; else if (y > bottom) bottom = y;
+      op = op.next!;
+    } while (op !== outrec.pts);
+    return { left, top, right, bottom };
+  }
+
   // 'owner' is given only during PolyTree nesting, when op2 is owner.pts and
   // the ring no longer changes, so its cleaned path can be kept on the owner.
   // 'index', when given, is the owner's StripeIndex and locates points in op2.
+  // 'bounds', when given, is op2's bounds: a point outside them is outside op2, which
+  // pointInOpPolygon finds only after walking all of it.
   protected path1InsidePath2(
-    op1: OutPt, op2: OutPt, owner?: OutRec, index: StripeIndex | null = null
+    op1: OutPt, op2: OutPt, owner?: OutRec, index: StripeIndex | null = null, bounds: Rect64 | null = null
   ): boolean {
     // we need to make some accommodation for rounding errors
     // so we won't jump if the first vertex is found outside
     let pip = PointInPolygonResult.IsOn;
     let op = op1;
     do {
-      switch (index !== null ? index.pointInPolygon(op.pt) : this.pointInOpPolygon(op.pt, op2)) {
+      const pt = op.pt;
+      switch (index !== null ? index.pointInPolygon(pt)
+        : bounds !== null && (pt.x < bounds.left || pt.x > bounds.right || pt.y < bounds.top || pt.y > bounds.bottom)
+          ? PointInPolygonResult.IsOutside
+          : this.pointInOpPolygon(pt, op2)) {
         case PointInPolygonResult.IsOutside:
           if (pip === PointInPolygonResult.IsOutside) return false;
           pip = PointInPolygonResult.IsOutside;
@@ -2569,7 +2605,7 @@ private addLocalMinPoly(ae1: Active, ae2: Active, pt: Point64, isNew: boolean = 
     // the ascending edge (see AddLocalMinPoly).
     if (prevHotEdge !== null) {
       if (this.usingPolytree) {
-        this.setOwner(outrec, prevHotEdge.outrec!);
+        this.setOwner(outrec, prevHotEdge.outrec!, true);
       }
       outrec.owner = prevHotEdge.outrec;
       if (this.outrecIsAscending(prevHotEdge) === isNew) {
@@ -3123,7 +3159,7 @@ private addLocalMaxPoly(ae1: Active, ae2: Active, pt: Point64): OutPt | null {
     outrec.pts = outrec.pts!.next;
   }
 
-private setOwner(outrec: OutRec, newOwner: OutRec): void {
+private setOwner(outrec: OutRec, newOwner: OutRec, outrecIsNew: boolean = false): void {
   //precondition1: new_owner is never null
   while (newOwner.owner !== null && newOwner.owner.pts === null) {
     newOwner.owner = newOwner.owner.owner;
@@ -3132,10 +3168,13 @@ private setOwner(outrec: OutRec, newOwner: OutRec): void {
 
   //make sure that outrec isn't an owner of newOwner
   let tmp: OutRec | null = newOwner;
-  while (tmp !== null && tmp !== outrec) {
-    tmp = tmp.owner;
+  // no owner chain can reach a new outrec, so the climb, as long as the input nests deep, is skipped
+  if (!outrecIsNew) {
+    while (tmp !== null && tmp !== outrec) {
+      tmp = tmp.owner;
+    }
   }
-  if (tmp !== null) {
+  if (tmp === outrec) {
     newOwner.owner = outrec.owner;
     newOwner.isSweepRing = false;
   }
