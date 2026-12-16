@@ -381,6 +381,8 @@ export class ClipperOffset {
   // arc approximations without producing excessively small segment lengths.
   // See also: https://www.angusj.com/clipper2/Docs/Trigonometry.htm
   private static readonly arc_const = 0.002; // <-- 1/500
+  // clamping caps a full circle's arc steps here, which still builds an arc of any delta
+  private static readonly clampedStepsPer360 = 1048576; // 2^20
 
   private readonly groupList: Group[] = [];
   private pathOut: Path64 = [];
@@ -401,6 +403,18 @@ export class ClipperOffset {
   public miterLimit: number = 2.0;
   public preserveCollinear: boolean = false;
   public reverseSolution: boolean = false;
+  // Enable only when the combined input winds nowhere negatively after group orientation, as for any boolean
+  // result. Growing round offsets then emit some concave joins as the single point where their offset edges
+  // cross. That rounds differently, so boundaries may move by about a unit and features narrower than that may
+  // open or close. Such a join keeps its vertex's z and skips the Z callback.
+  public nonNegativeInput: boolean = false;
+  // Enable to clamp what would otherwise throw a RangeError. A delta beyond Number.MAX_SAFE_INTEGER, from execute
+  // or the delta callback, keeps its sign at that magnitude. Output coordinates beyond it saturate to it, which can
+  // cut across the region where an edge left the range. Arc steps are capped at a rate of 2^20 per full circle, so
+  // arcs can be coarser than arcTolerance asks. A NaN delta can't be clamped and still throws.
+  public clampToRange: boolean = false;
+  // concave round joins are emitted as crossings in this execute
+  private concaveCrossings: boolean = false;
   public zCallback?: (bot1: Point64, top1: Point64, bot2: Point64, top2: Point64, intersectPt: Point64) => void;
 
   public deltaCallback: ((path: Path64, pathNorms: PathD, currPt: number, prevPt: number) => number) | null = null;
@@ -610,31 +624,48 @@ export class ClipperOffset {
     throw new RangeError(message);
   }
 
-  // a delta that isn't finite, or that passes the safe integer limit, has no offset
-  private checkDelta(delta: number): void {
-    if (!(Math.abs(delta) <= Number.MAX_SAFE_INTEGER)) {
-      this.fail("ClipperOffset: delta must be finite and within Number.MAX_SAFE_INTEGER");
+  // a delta that isn't finite, or that passes the safe integer limit, has no offset. Clamping keeps its sign at the
+  // largest valid magnitude, but a NaN has no magnitude to clamp, so it fails either way
+  private checkDelta(delta: number): number {
+    if (Math.abs(delta) <= Number.MAX_SAFE_INTEGER) return delta;
+    if (this.clampToRange && !Number.isNaN(delta)) {
+      return delta < 0 ? -Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
     }
+    return this.fail("ClipperOffset: delta must be finite and within Number.MAX_SAFE_INTEGER");
   }
 
-  // an arc needing more steps than maxArcSteps can't be built, so the offset fails
+  // TS: an arc of more steps than this fails the offset. C++ allows what an int holds, 2^31 - 1, but memory here
+  // runs out well before that, and an arc at this limit still builds with room to spare
+  private static readonly maxArcSteps = 4194304; // 2^22
+
   private checkArcSteps(steps: number): number {
-    if (!(steps <= InternalClipper.maxArcSteps)) this.fail("ClipperOffset: the arc tolerance asks for too many steps");
+    if (!(steps <= ClipperOffset.maxArcSteps)) {
+      this.fail("ClipperOffset: arcTolerance is too small for this delta, an arc would need more than 2^22 steps");
+    }
     return steps;
   }
 
   // the unions that tidy an offset need its points within the safe integer limit,
-  // which a large delta or miter can carry them past
+  // which a large delta or miter can carry them past. Clamping saturates each coordinate beyond it instead.
+  // Only points the offset made can be out of range, so no point of the input is changed
   private checkCoordRange(paths: Paths64, from: number): void {
+    const limit = Number.MAX_SAFE_INTEGER;
     for (let i = from; i < paths.length; i++) {
       const path = paths[i];
       for (let j = 0; j < path.length; j++) {
         const pt = path[j];
-        if (!(Math.abs(pt.x) <= Number.MAX_SAFE_INTEGER && Math.abs(pt.y) <= Number.MAX_SAFE_INTEGER)) {
+        if (Math.abs(pt.x) <= limit && Math.abs(pt.y) <= limit) continue;
+        if (!this.clampToRange || Number.isNaN(pt.x) || Number.isNaN(pt.y)) {
           this.fail("ClipperOffset: the offset passes Number.MAX_SAFE_INTEGER");
         }
+        pt.x = ClipperOffset.clampCoord(pt.x);
+        pt.y = ClipperOffset.clampCoord(pt.y);
       }
     }
+  }
+
+  private static clampCoord(v: number): number {
+    return v > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : v < -Number.MAX_SAFE_INTEGER ? -Number.MAX_SAFE_INTEGER : v;
   }
 
   private keepGrownRegions(): void {
@@ -650,7 +681,7 @@ export class ClipperOffset {
   }
 
   private executeInternal(delta: number): void {
-    this.checkDelta(delta);
+    delta = this.checkDelta(delta);
     if (this.groupList.length === 0) return;
     this.setGroupOrientations();
 
@@ -674,6 +705,9 @@ export class ClipperOffset {
       }
     } else {
       this.delta = delta;
+      this.concaveCrossings = this.nonNegativeInput && delta > 0 && delta < 17592186044416 && // 2^44
+        this.deltaCallback === null &&
+        this.groupList.every(g => g.joinType === JoinType.Round && g.endType === EndType.Polygon);
       this.mitLimSqr = (this.miterLimit <= 1 ?
         2.0 : 2.0 / ClipperOffset.sqr(this.miterLimit));
 
@@ -894,7 +928,8 @@ export class ClipperOffset {
     const absDelta = Math.abs(delta);
     const arcTol = this.arcTolerance > ClipperOffset.Tolerance ?
       Math.min(absDelta, this.arcTolerance) : absDelta * ClipperOffset.arc_const;
-    const stepsPer360 = Math.min(Math.PI / Math.acos(1 - arcTol / absDelta), absDelta * Math.PI);
+    let stepsPer360 = Math.min(Math.PI / Math.acos(1 - arcTol / absDelta), absDelta * Math.PI);
+    if (this.clampToRange && stepsPer360 > ClipperOffset.clampedStepsPer360) stepsPer360 = ClipperOffset.clampedStepsPer360;
     this.stepSin = Math.sin((2 * Math.PI) / stepsPer360);
     this.stepCos = Math.cos((2 * Math.PI) / stepsPer360);
     if (delta < 0.0) this.stepSin = -this.stepSin;
@@ -957,8 +992,7 @@ export class ClipperOffset {
     else if (sinA < -1.0) sinA = -1.0;
 
     if (this.deltaCallback !== null) {
-      this.groupDelta = this.deltaCallback(path, this.normals, j, k);
-      this.checkDelta(this.groupDelta);
+      this.groupDelta = this.checkDelta(this.deltaCallback(path, this.normals, j, k));
       if (group.pathsReversed) this.groupDelta = -this.groupDelta;
     }
     if (Math.abs(this.groupDelta) <= ClipperOffset.Tolerance) {
@@ -1013,7 +1047,7 @@ export class ClipperOffset {
     const shrinking = group.outerSign !== 0 && this.delta < 0 && this.delta > -17592186044416 && // -2^44
       this.deltaCallback === null;
 
-    if (shrinking && cnt >= 3) {
+    if ((shrinking || this.concaveCrossings) && cnt >= 3) {
       this.offsetPolygonCrossings(group, path);
     } else {
       let prev = cnt - 1;
@@ -1037,10 +1071,10 @@ export class ClipperOffset {
     const cosA = InternalClipper.dotProductD(this.normals[j], this.normals[k]);
     if (sinA * this.groupDelta >= 0 || cosA < 0) return 0;
 
-    // only where rounding can move a tip across the other offset edge. Rounding the crossing can
+    // when shrinking, only where rounding can move a tip across the other offset edge. Rounding the crossing can
     // still leave a sliver about a unit wide where a shape is shrunk past its width.
     const absDelta = Math.abs(this.groupDelta);
-    if (absDelta * (1 - cosA) >= 2) return 0;
+    if (!this.concaveCrossings && absDelta * (1 - cosA) >= 2) return 0;
 
     // beyond this a double can't place the crossing, or the sweep its edges, to within a unit
     const limit = 4503599627370496 - 2 * absDelta; // 2^52
@@ -1093,8 +1127,7 @@ export class ClipperOffset {
     const highI = path.length - 1;
 
     if (this.deltaCallback !== null) {
-      this.groupDelta = this.deltaCallback(path, this.normals, 0, 0);
-      this.checkDelta(this.groupDelta);
+      this.groupDelta = this.checkDelta(this.deltaCallback(path, this.normals, 0, 0));
     }
 
     // do the line start cap
@@ -1127,8 +1160,7 @@ export class ClipperOffset {
     this.normals[0] = this.normals[highI];
 
     if (this.deltaCallback !== null) {
-      this.groupDelta = this.deltaCallback(path, this.normals, highI, highI);
-      this.checkDelta(this.groupDelta);
+      this.groupDelta = this.checkDelta(this.deltaCallback(path, this.normals, highI, highI));
     }
     
     // do the line end cap
@@ -1175,6 +1207,9 @@ export class ClipperOffset {
       this.setArcSteps(this.groupDelta);
     }
 
+    // an arc of under two steps a half turn is coarser than the crossing it would be swapped for
+    this.concaveCrossings = this.concaveCrossings && this.stepsPerRad * Math.PI >= 2;
+
     for (let pathIdx = 0; pathIdx < group.inPaths.length; pathIdx++) {
       if (group.isStrayPath(pathIdx)) continue;
 
@@ -1190,8 +1225,7 @@ export class ClipperOffset {
         let pointDelta = (group.endType === EndType.Polygon) ? this.delta : Math.abs(this.delta);
 
         if (this.deltaCallback !== null) {
-          pointDelta = this.deltaCallback(pathIn, this.normals, 0, 0);
-          this.checkDelta(pointDelta);
+          pointDelta = this.checkDelta(this.deltaCallback(pathIn, this.normals, 0, 0));
           this.groupDelta = group.pathsReversed ? -pointDelta : pointDelta;
         }
 
@@ -1203,10 +1237,25 @@ export class ClipperOffset {
           // doRound may have left the arc steps of another path's delta
           if (this.deltaCallback !== null) this.setArcSteps(this.groupDelta);
           // a point's circle is held to the limit doRound sets for an arc
-          const steps = this.checkArcSteps(Math.ceil(this.stepsPerRad * 2 * Math.PI));
-          this.pathOut = ClipperOffset.ellipse(pt, Math.abs(this.groupDelta), Math.abs(this.groupDelta), steps);
+          const radius = Math.abs(this.groupDelta);
+          let steps = this.checkArcSteps(Math.ceil(this.stepsPerRad * 2 * Math.PI));
+          // clamping caps the circle, and ellipse's own count for 2 steps or fewer, as it does an arc
+          if (this.clampToRange) {
+            steps = Math.min(steps > 2 ? steps : Math.max(3, Math.trunc(Math.PI * Math.sqrt(radius))),
+              ClipperOffset.clampedStepsPer360);
+          }
+          this.pathOut = ClipperOffset.ellipse(pt, radius, radius, steps);
           // ellipse returns nothing for a circle that passes the safe integer limit
-          if (this.pathOut.length === 0) this.fail("ClipperOffset: the offset passes Number.MAX_SAFE_INTEGER");
+          if (this.pathOut.length === 0) {
+            if (!this.clampToRange) this.fail("ClipperOffset: the offset passes Number.MAX_SAFE_INTEGER");
+            // the circle about the origin, moved to the point and saturated
+            for (const p of ClipperOffset.ellipse({ x: 0, y: 0 }, radius, radius, steps)) {
+              this.pathOut.push({
+                x: ClipperOffset.clampCoord(InternalClipper.roundAwayFromZero(pt.x + p.x)),
+                y: ClipperOffset.clampCoord(InternalClipper.roundAwayFromZero(pt.y + p.y))
+              });
+            }
+          }
           if (ptz !== 0) for (let i = 0; i < this.pathOut.length; i++) this.pathOut[i].z = ptz;
         } else {
           const d = Math.ceil(Math.abs(this.groupDelta));
