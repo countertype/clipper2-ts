@@ -1,7 +1,7 @@
 // A three-point ring with two corners within a unit of each other is dropped as a leftover of rounding.
 // An input triangle of that size is a region, and is returned (PolyClipping/Clipper2 #27).
 import { describe, test, expect } from 'vitest';
-import { Clipper, ClipType, FillRule, PolyTree64, type Paths64 } from '../src';
+import { Clipper, Clipper64, ClipType, FillRule, PointInPolygonResult, PolyTree64, type Paths64 } from '../src';
 
 // the triangles reported in the issue, then a long thin one
 const triangles: number[][] = [
@@ -62,5 +62,69 @@ describe('very small input triangles (PolyClipping/Clipper2 #27)', () => {
     const subj: Paths64 = [Clipper.makePath([8, 6, 7, 0, 7, 10])];
     const clip: Paths64 = [Clipper.makePath([1, 4, 9, 4, 3, 2])];
     expect(Clipper.booleanOp(ClipType.Intersection, subj, clip, FillRule.NonZero).length).toBe(0);
+  });
+
+  test('a thin lobe with a rounded crossing is kept (upstream 3f7132e2)', () => {
+    // the crossing rounds to a unit beside the first vertex, which leaves one lobe a triangle about 140 long and
+    // 1.4 wide with two corners very close together
+    const subj: Paths64 = [Clipper.makePath([4983885, 1171476, 4983984, 1171376, 4983788, 1171580, 4983894, 1171485])];
+    const inside = { x: 4983888, y: 1171474 };
+    for (const fillRule of fillRules) {
+      const solution = Clipper.booleanOp(ClipType.Union, subj, [], fillRule);
+      expect(solution.length).toBe(2);
+      expect(solution.filter(p => Clipper.pointInPolygon(inside, p) === PointInPolygonResult.IsInside).length).toBe(1);
+      expect(solution.every(p => Clipper.isPositive(p))).toBe(true);
+
+      const tree = new PolyTree64();
+      Clipper.booleanOpWithPolyTree(ClipType.Union, subj, [], tree, fillRule);
+      expect(tree.count).toBe(2);
+    }
+    // many of them, each with a side that is an input edge
+    const many: Paths64 = [];
+    for (let i = 0; i < 2000; i++) {
+      many.push(Clipper.translatePath(Clipper.makePath([85, 476, 184, 376, -12, 580, 94, 485]), (i % 50) * 400, Math.floor(i / 50) * 400));
+    }
+    expect(Clipper.booleanOp(ClipType.Union, many, [], FillRule.NonZero).length).toBe(4000);
+
+    // the same lobe is no region of the result where the clip covers it
+    const cover: Paths64 = [Clipper.makePath([4983700, 1171300, 4984100, 1171300, 4984100, 1171700, 4983700, 1171700])];
+    expect(Clipper.booleanOp(ClipType.Difference, subj, cover, FillRule.NonZero).length).toBe(0);
+  });
+
+  test('thin lobes with no side on one input edge are all kept', () => {
+    // a vertex midway along the lobe's long side leaves none of its sides as one input edge, so the input's winding
+    // at each lobe's centroid decides, however many there are
+    const subj: Paths64 = [];
+    for (let i = 0; i < 400; i++) {
+      subj.push(Clipper.translatePath(Clipper.makePath([85, 476, 118, 438, 151, 400, -10, 589, 94, 485]), (i % 20) * 400, Math.floor(i / 20) * 400));
+    }
+    const clipper = new Clipper64();
+    clipper.preserveCollinear = false;
+    clipper.addSubject(subj);
+    const solution: Paths64 = [];
+    clipper.execute(ClipType.Union, FillRule.NonZero, solution);
+    expect(solution.length).toBe(800);
+    expect(solution.every(p => p.length === 3 && Clipper.isPositive(p))).toBe(true);
+
+    const tree = new PolyTree64();
+    clipper.execute(ClipType.Union, FillRule.NonZero, tree);
+    expect(tree.count).toBe(800);
+  });
+
+  test('a thin triangle between rounded crossings is dropped where the input is not filled', () => {
+    // three nearly coincident edges cross near (1483,1773), (1482,1774) and (1240,1492). Rounded, the crossings make
+    // a triangle as wide as a thin lobe, but the edges leave nothing filled there
+    const subj: Paths64 = [
+      Clipper.makePath([2113, 239, 2044, 2427, 1841, 2431]),
+      Clipper.makePath([2043, 2426, 278, 2244, 2149, 1513, 2043, 2427, 958, 1166, 280, 2246, 1841, 2431, 353, 142, 960, 1166]),
+      Clipper.makePath([2111, 237, 960, 1165, 2043, 2427, 2045, 2428, 278, 2245, 279, 2246, 1843, 2432]),
+    ];
+    const clip: Paths64 = [
+      Clipper.makePath([280, 2244, 2113, 237, 1842, 2432, 278, 2246]),
+      Clipper.makePath([2045, 2426, 959, 1165, 2043, 2427, 2112, 238, 2044, 2428, 279, 2245, 2113, 238, 958, 1166]),
+    ];
+    const solution = Clipper.booleanOp(ClipType.Xor, subj, clip, FillRule.NonZero);
+    expect(solution.some(p => p.some(pt => pt.x === 1240 && pt.y === 1492) && p.length === 3)).toBe(false);
+    expect(Clipper.areaPaths(solution)).toBe(993922.5);
   });
 });

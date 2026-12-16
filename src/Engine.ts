@@ -299,18 +299,15 @@ export class StripeIndex {
       const a = edgeA[stripe[k]];
       const b = edgeB[stripe[k]];
 
-      // TS: an edge wholly above or below the point can neither hold it nor cross its
-      // level, so the cross product (which may need BigInt) is only taken for the rest
+      // Skip edges that cannot meet the rightward ray: those wholly above or below the point, or wholly left of it.
+      // (the cross product may need BigInt, so it is only taken for the rest)
       const aAbove = a.y > py, bAbove = b.y > py;
-      if (aAbove === bAbove && a.y !== py && b.y !== py) continue;
+      if ((aAbove === bAbove && a.y !== py && b.y !== py) || (a.x < px && b.x < px)) continue;
 
       const cross = InternalClipper.crossProductSign(a, b, pt);
 
-      // On-segment needs the bbox check; collinear (cross == 0) alone catches points
-      // on the edge's infinite line but off the segment.
-      if (cross === 0 &&
-        px >= (a.x < b.x ? a.x : b.x) && px <= (a.x > b.x ? a.x : b.x) &&
-        py >= (a.y < b.y ? a.y : b.y) && py <= (a.y > b.y ? a.y : b.y)) {
+      // The skip above already bounds py and the upper x, so on-segment needs only the lower x.
+      if (cross === 0 && px >= (a.x < b.x ? a.x : b.x)) {
         return PointInPolygonResult.IsOn;
       }
 
@@ -348,10 +345,112 @@ export class OutRec {
   // TS: some point of the ring is off an edge that put it there, as a rounded crossing is. A ring without one lies
   // exactly on input edges, so a very small triangle of it is a region of the input and is kept
   public hasRoundedPt: boolean = false;
+  // TS: cleanCollinear has run on it, so its points are as they will be returned
+  public isCleaned: boolean = false;
   // Lazily built during PolyTree nesting; only valid once pts is stable.
   public pipIndex: StripeIndex | null = null;
   // Cleaned copy of pts for the containment fallback; same lifetime as pipIndex.
   public cleanPath: Path64 | null = null;
+}
+
+// TS: a very small triangle whose centroid resolveRegions tests, and the windings counted around it. The centroid is
+// held in thirds of a unit from the corner a, so that it and every vertex measured the same way are whole numbers
+class RegionQuery {
+  public readonly ax: number;
+  public readonly ay: number;
+  public readonly qx: number;
+  public readonly qy: number;
+  // the centroid to within a unit, for finding it
+  public readonly x: number;
+  public readonly y: number;
+  // the whole y at or just below the centroid
+  public readonly height: number;
+  public readonly isOuter: boolean;
+  public subj = 0;
+  public clip = 0;
+  public others = 0;
+
+  constructor(public readonly ring: OutRec) {
+    const op = ring.pts!;
+    const a = op.pt, b = op.next!.pt, c = op.prev.pt;
+    const bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y;
+    this.ax = a.x;
+    this.ay = a.y;
+    this.qx = bx + cx;
+    this.qy = by + cy;
+    this.x = a.x + this.qx / 3;
+    this.y = a.y + this.qy / 3;
+    this.height = a.y + Math.floor(this.qy / 3);
+    this.isOuter = bx * cy - by * cx > 0;
+    // too long for its centroid to be exact, so it is left undecided and dropped
+    const limit = 1125899906842624; // 2^50
+    if (Math.abs(bx) > limit || Math.abs(by) > limit || Math.abs(cx) > limit || Math.abs(cy) > limit) this.subj = NaN;
+  }
+}
+
+// TS: the regions bucketed by centroid on a grid of about one cell each, to find those within a rectangle
+class RegionGrid {
+  private readonly cells: RegionQuery[][] = [];
+  private readonly byHeight: RegionQuery[];
+  // cells along each side
+  private readonly count: number;
+  private readonly left: number;
+  private readonly top: number;
+  private readonly cellWidth: number;
+  private readonly cellHeight: number;
+
+  constructor(regions: RegionQuery[]) {
+    let left = regions[0].x, right = left, top = regions[0].y, bottom = top;
+    for (const region of regions) {
+      if (region.x < left) left = region.x;
+      else if (region.x > right) right = region.x;
+      if (region.y < top) top = region.y;
+      else if (region.y > bottom) bottom = region.y;
+    }
+    this.count = Math.ceil(Math.sqrt(regions.length));
+    this.left = left;
+    this.top = top;
+    this.cellWidth = Math.max(1, (right - left) / this.count);
+    this.cellHeight = Math.max(1, (bottom - top) / this.count);
+    for (let i = this.count * this.count; i > 0; i--) this.cells.push([]);
+    for (const region of regions) this.cells[this.row(region.y) * this.count + this.column(region.x)].push(region);
+    this.byHeight = regions.slice().sort(RegionGrid.compareHeights);
+  }
+
+  private column(x: number): number {
+    const i = Math.floor((x - this.left) / this.cellWidth);
+    return i < 0 ? 0 : i >= this.count ? this.count - 1 : i;
+  }
+
+  private row(y: number): number {
+    const i = Math.floor((y - this.top) / this.cellHeight);
+    return i < 0 ? 0 : i >= this.count ? this.count - 1 : i;
+  }
+
+  // returns, sorted by height, the regions whose centroids are within a unit of the bounds, and perhaps others.
+  // Bounds over a large share of the grid get every region, which costs less than picking and sorting most of them.
+  // Otherwise the regions are listed in scratch
+  public within(bounds: Rect64, scratch: RegionQuery[]): RegionQuery[] {
+    const left = bounds.left - 1, top = bounds.top - 1, right = bounds.right + 1, bottom = bounds.bottom + 1;
+    const firstColumn = this.column(left), lastColumn = this.column(right);
+    const firstRow = this.row(top), lastRow = this.row(bottom);
+    if ((lastColumn - firstColumn + 1) * (lastRow - firstRow + 1) * 4 > this.cells.length) return this.byHeight;
+
+    scratch.length = 0;
+    for (let row = firstRow; row <= lastRow; row++) {
+      for (let column = firstColumn; column <= lastColumn; column++) {
+        for (const region of this.cells[row * this.count + column]) {
+          if (region.x >= left && region.x <= right && region.y >= top && region.y <= bottom) scratch.push(region);
+        }
+      }
+    }
+    if (scratch.length > 1) scratch.sort(RegionGrid.compareHeights);
+    return scratch;
+  }
+
+  private static compareHeights(r1: RegionQuery, r2: RegionQuery): number {
+    return r1.height - r2.height;
+  }
 }
 
 export class HorzSegment {
@@ -414,12 +513,10 @@ export class Active {
   public prevInAEL: Active | null = null;
   public nextInAEL: Active | null = null;
 
-  // SEL: 'sorted edge list' (Vatti's ST - sorted table)
-  //     linked list used when sorting edges into their new positions at the
-  //     top of scanbeams, but also (re)used to process horizontals.
-  public prevInSEL: Active | null = null;
+  // next horizontal waiting to be processed (see pushHorz)
   public nextInSEL: Active | null = null;
-  public jump: Active | null = null;
+  // next edge ending at the top of the scanbeam (see ClipperBase.topEdges)
+  public nextAtTop: Active | null = null;
   public vertexTop: Vertex | null = null;
   public localMin: LocalMinima | null = null; // the bottom of an edge 'bound' (also Vatti)
   public isLeftBound: boolean = false;
@@ -752,6 +849,8 @@ export class ClipperBase {
   protected readonly minimaList: LocalMinima[] = [];
   protected readonly intersectList: IntersectNode[] = [];
   protected readonly vertexList: Vertex[] = [];
+  // TS: the reusable data attached since the last clear()
+  private readonly attachedData = new Set<ReuseableDataContainer64>();
   protected readonly outrecList: OutRec[] = [];
   protected readonly scanlineHeap = new ScanlineHeap();
   // For very small inputs, a heap + set can cost more than it saves.
@@ -769,9 +868,20 @@ export class ClipperBase {
   private hasLocMin: boolean = false;
   protected currentBotY: number = 0;
   // True when every active edge's curX already equals topX(edge, topY) for the
-  // scanbeam top being processed (set by buildIntersectList when the SEL scan
+  // scanbeam top being processed (set by buildIntersectList when its scan
   // finds no inversions, i.e. no intersections; consumed by doTopOfScanbeam).
   private curXValidAtTop: boolean = false;
+  // Edges ending at the top of the scanbeam, chained in AEL order through nextAtTop.
+  // Used only by the doTopOfScanbeam that follows a scan without inversions.
+  private topEdges: Active | null = null;
+  // AEL positions [selLo, selHi), starting at edge selFirst, whose curX order is broken. Edges outside every window
+  // are already in place. selMaxX is the largest curX before the window's last edge
+  private readonly selLo: number[] = [];
+  private readonly selHi: number[] = [];
+  private readonly selMaxX: number[] = [];
+  private readonly selFirst: Active[] = [];
+  // edges by AEL position, filled only inside the windows
+  private readonly selOrder: Active[] = [];
   protected isSortedMinimaList: boolean = false;
   // When there are no open paths, a lot of open-path branching becomes dead code,
   // and the sweep short-circuits on this. Held on each clipper, as in C++.
@@ -789,6 +899,13 @@ export class ClipperBase {
   // y ranges of input that the sweep crosses without the active edge list emptying,
   // sorted by top and built on first use: [top, bottom, 1 if small else 0] per band
   private readonly sweepBands: number[] = [];
+  // TS: the vertices of the closed input paths and a hash table of their places in that list, built once a run has
+  // asked hasInputSide a few times, which inputSideScans counts
+  private readonly inputVertices: Vertex[] = [];
+  private inputTable: Int32Array | null = null;
+  private inputSideScans = 0;
+  // TS: the very small triangles waiting on resolveRegions while it cleans the rings
+  private pendingRegions: OutRec[] | null = null;
 
   public preserveCollinear: boolean = true;
   public reverseSolution: boolean = false;
@@ -1002,12 +1119,20 @@ private static topX(ae: Active, currentY: number): number {
     this.collectCrossingOps = false;
     this.crossingOps.length = 0;
     this.sweepBands.length = 0;
+    this.inputVertices.length = 0;
+    this.inputTable = null;
+    this.inputSideScans = 0;
+    this.pendingRegions = null;
+    this.topEdges = null;
+    this.selFirst.length = 0;
+    this.selOrder.length = 0;
   }
 
   public clear(): void {
     this.clearSolutionOnly();
     this.minimaList.length = 0;
     this.vertexList.length = 0;
+    this.attachedData.clear();
     this.currentLocMin = 0;
     this.isSortedMinimaList = false;
     this.hasOpenPaths = false;
@@ -1131,10 +1256,33 @@ private static topX(ae: Active, currentY: number): number {
     // that the reuseableData object isn't destroyed before the Clipper object
     // that's using the data.
     this.isSortedMinimaList = false;
+    // TS: the sweep tells edges apart by their vertices, so a container attached again gets vertices of its own
+    const copies = this.attachedData.has(reuseableData) ? ClipperBase.copyVertices(reuseableData['vertexList']) : null;
+    this.attachedData.add(reuseableData);
     for (const lm of reuseableData['minimaList']) {
-      this.minimaList.push(new LocalMinima(lm.vertex, lm.polytype, lm.isOpen));
+      const vertex = copies === null ? lm.vertex : copies.get(lm.vertex)!;
+      this.minimaList.push(new LocalMinima(vertex, lm.polytype, lm.isOpen));
       if (lm.isOpen) this.hasOpenPaths = true;
     }
+  }
+
+  // Copies each ring of vertices, given by its head, and maps every vertex to its copy
+  private static copyVertices(heads: Vertex[]): Map<Vertex, Vertex> {
+    const copies = new Map<Vertex, Vertex>();
+    for (const head of heads) {
+      const headCopy = new Vertex(head.pt, head.flags, null);
+      copies.set(head, headCopy);
+      let prev = headCopy;
+      for (let v = head.next!; v !== head; v = v.next!) {
+        const copy = new Vertex(v.pt, v.flags, prev);
+        copies.set(v, copy);
+        prev.next = copy;
+        prev = copy;
+      }
+      prev.next = headCopy;
+      headCopy.prev = prev;
+    }
+    return copies;
   }
 
   private deleteFromAEL(ae: Active): void {
@@ -1207,6 +1355,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
   private insertLocalMinimaIntoAEL(botY: number): void {
     // Add any local minima (if any) at BotY ...
     // NB horizontal local minima edges should contain locMin.vertex.prev
+    let finger: Active | null = null;
     while (this.hasLocMinAtY(botY)) {
       const localMinima = this.popLocalMinima();
       let leftBound: Active | null;
@@ -1269,7 +1418,8 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
       let contributing: boolean;
       leftBound!.isLeftBound = true;
-      this.insertLeftEdge(leftBound!);
+      this.insertLeftEdge(leftBound!, finger);
+      finger = leftBound;
 
       if (!this.hasOpenPaths) {
         // Closed-path-only fast path.
@@ -1705,9 +1855,20 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
     // When the preceding buildIntersectList found no inversions, every edge's
     // curX already equals topX(ae, y), so skip recomputing it (topX is pure in
     // ae.bot/ae.dx/y, none of which change below for edges not at their top).
-    const curXValid = this.curXValidAtTop;
-    this.curXValidAtTop = false;
-    this.sel = null; // sel is reused to flag horizontals (see PushHorz below)
+    if (this.curXValidAtTop) {
+      this.curXValidAtTop = false;
+      // Only the edges ending at y change. Nothing below reorders the edges still to be visited, so visiting
+      // them in their AEL order matches the walk further down.
+      for (let ae = this.topEdges; ae !== null; ae = ae.nextAtTop) {
+        // a maxima partner removed by an earlier doMaxima
+        // TS: a removed edge keeps its links, so it is known by its neighbour no longer pointing back
+        if (ae.prevInAEL !== null ? ae.prevInAEL.nextInAEL !== ae : this.actives !== ae) continue;
+        if (ClipperBase.isMaximaEdge(ae)) this.doMaxima(ae);
+        else this.doIntermediateVertex(ae);
+      }
+      return;
+    }
+
     let ae = this.actives;
     while (ae !== null) {
       // NB 'ae' will never be horizontal here
@@ -1717,18 +1878,21 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
           ae = this.doMaxima(ae); // TOP OF BOUND (MAXIMA)
           continue;
         } else {
-          // INTERMEDIATE VERTEX ...
-          if (ClipperBase.isHotEdge(ae)) this.addOutPt(ae, ae.top);
-          this.updateEdgeIntoAEL(ae);
-          if (ClipperBase.isHorizontal(ae)) {
-            this.pushHorz(ae); // horizontals are processed later
-          }
+          this.doIntermediateVertex(ae);
         }
-      } else if (!curXValid) { // i.e. not the top of the edge
+      } else { // i.e. not the top of the edge
         ae.curX = ClipperBase.topX(ae, y);  // TopX already returns correctly rounded integer
       }
 
       ae = ae.nextInAEL;
+    }
+  }
+
+  private doIntermediateVertex(ae: Active): void {
+    if (ClipperBase.isHotEdge(ae)) this.addOutPt(ae, ae.top);
+    this.updateEdgeIntoAEL(ae);
+    if (ClipperBase.isHorizontal(ae)) {
+      this.pushHorz(ae); // horizontals are processed later
     }
   }
 
@@ -1982,63 +2146,96 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
     // Calculate edge positions at the top of the current scanbeam, and from this
     // we will determine the intersections required to reach these new positions.
-    // If the AEL is already sorted by the new curX values (no adjacent
-    // inversions), no edges intersect within this scanbeam, so skip the merge
-    // sort; every edge's curX is then already correct for topY.
-    if (!this.adjustCurrXAndCopyToSEL(topY)) {
+    // If the AEL is already sorted by the new curX values, no edges intersect
+    // within this scanbeam, so the sort is skipped; every edge's curX is then
+    // already correct for topY.
+    if (!this.adjustCurrXAndFindSelWindows(topY)) {
       this.curXValidAtTop = true;
       return false;
     }
 
-    // Find all edge intersections in the current scanbeam using a stable merge
-    // sort that ensures only adjacent edges are intersecting. Intersect info is
-    // stored in intersectList ready to be processed in ProcessIntersectList.
-    // Re merge sorts see https://stackoverflow.com/a/46319131/359538
+    // A stable bottom-up merge sort by curX finds the intersections, and only edges inside a window ever move.
+    // Merge blocks stay aligned to the AEL head and windows are visited left to right, which keeps the full
+    // sort's node order for intersections at the same point.
+    const selLo = this.selLo, selHi = this.selHi, selFirst = this.selFirst, selOrder = this.selOrder;
+    let windows = selLo.length;
+    // TS: grown one slot at a time, since a write past the end would leave holes
+    for (let n = selOrder.length, end = selHi[windows - 1]; n < end; n++) selOrder.push(selFirst[0]);
+    for (let k = 0; k < windows; k++) {
+      let ae = selFirst[k];
+      for (let i = selLo[k], hi = selHi[k]; i < hi; i++, ae = ae.nextInAEL!) selOrder[i] = ae;
+    }
 
-    let left = this.sel;
-
-    while (left !== null && left.jump !== null) {
-      let prevBase: Active | null = null;
-      while (left !== null && left.jump !== null) {
-        let currBase = left;
-        let right: Active | null = left.jump;
-        let lEnd: Active | null = right;
-        const rEnd: Active | null = right?.jump || null;
-        left.jump = rEnd;
-        
-        while (left !== lEnd && right !== rEnd) {
-          if (right!.curX < left!.curX) {
-            let tmp = right!.prevInSEL!;
-            while (true) {
-              this.addNewIntersectNode(tmp, right!, topY);
-              if (tmp === left) break;
-              tmp = tmp.prevInSEL!;
-            }
-
-            tmp = right!;
-            right = this.extractFromSEL(tmp);
-            lEnd = right; // Update lEnd - this is the critical fix!
-            if (left !== null) this.insert1Before2InSEL(tmp, left);
-            if (left !== currBase) continue;
-            currBase = tmp;
-            currBase.jump = rEnd;
-            if (prevBase === null) {
-              this.sel = currBase;
-            } else {
-              prevBase.jump = currBase;
-            }
-          } else {
-            left = left!.nextInSEL;
-          }
+    // TS: the block size is multiplied since a shift would wrap beyond 2^31
+    for (let half = 1; windows > 0; half *= 2) {
+      const block = half * 2;
+      let kept = 0;
+      for (let k = 0; k < windows; k++) {
+        const lo = selLo[k], hi = selHi[k];
+        let mid = Math.floor(lo / block) * block + half;
+        if (mid <= lo) mid += block;
+        for (; mid < hi; mid += block) {
+          this.mergeSelRange(mid - half > lo ? mid - half : lo, mid, mid + half < hi ? mid + half : hi, topY);
         }
-
-        prevBase = currBase;
-        left = rEnd;
+        if (Math.floor(lo / block) !== Math.floor((hi - 1) / block)) {
+          selLo[kept] = lo;
+          selHi[kept++] = hi;
+        }
       }
-      left = this.sel;
+      windows = kept;
     }
 
     return this.intersectList.length > 0;
+  }
+
+  // Merges the sorted ranges [lo, mid) and [mid, hi) of selOrder in place. An edge taken from the right range
+  // intersects every edge it passes, nearest first.
+  private mergeSelRange(lo: number, mid: number, hi: number, topY: number): void {
+    const sel = this.selOrder;
+    if (sel[mid - 1].curX <= sel[mid].curX) return;
+
+    while (lo < mid && mid < hi) {
+      const right = sel[mid];
+      if (right.curX < sel[lo].curX) {
+        for (let i = mid; i > lo; i--) {
+          this.addNewIntersectNode(sel[i - 1], right, topY);
+          sel[i] = sel[i - 1];
+        }
+        sel[lo] = right;
+        mid++;
+      }
+      lo++;
+    }
+  }
+
+  // e, at AEL position i, is left of maxX, the largest curX before it. Grows or starts the window that ends at e so
+  // that it holds every earlier edge further right, merging the windows it reaches.
+  private addToSelWindow(e: Active, i: number, maxX: number): void {
+    const selLo = this.selLo, selHi = this.selHi, selMaxX = this.selMaxX, selFirst = this.selFirst;
+    const x = e.curX;
+    let lo = i;
+    let first = e;
+
+    for (;;) {
+      const last = selLo.length - 1;
+      const base = last < 0 ? 0 : selHi[last];
+      for (let prev = first.prevInAEL; lo > base && prev!.curX > x; prev = prev!.prevInAEL) {
+        first = prev!;
+        lo--;
+      }
+      if (lo > base || last < 0 || selMaxX[last] <= x) break;
+      lo = selLo[last];
+      first = selFirst[last];
+      selLo.pop();
+      selHi.pop();
+      selMaxX.pop();
+      selFirst.pop();
+    }
+
+    selLo.push(lo);
+    selHi.push(i + 1);
+    selMaxX.push(maxX);
+    selFirst.push(first);
   }
 
   private processIntersectList(): void {
@@ -2078,27 +2275,41 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
     return (inode.edge1.nextInAEL === inode.edge2) || (inode.edge1.prevInAEL === inode.edge2);
   }
 
-  // Returns true if any adjacent pair is inverted at topY (i.e. at least one
+  // Returns true if the edges are out of order by curX at topY (i.e. at least one
   // intersection exists within this scanbeam).
-  private adjustCurrXAndCopyToSEL(topY: number): boolean {
+  private adjustCurrXAndFindSelWindows(topY: number): boolean {
+    this.selLo.length = 0;
+    this.selHi.length = 0;
+    this.selMaxX.length = 0;
+    this.selFirst.length = 0;
     let ae = this.actives;
-    this.sel = ae;
-    let prevX = Number.NEGATIVE_INFINITY;
-    let inverted = false;
+    let tail: Active | null = null;
+    this.topEdges = null;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let i = 0;
     while (ae !== null) {
-      ae.prevInSEL = ae.prevInAEL;
-      ae.nextInSEL = ae.nextInAEL;
-      ae.jump = ae.nextInSEL;
       // it is safe to ignore 'joined' edges here because
       // if necessary they will be split in IntersectEdges()
-      const x = ClipperBase.topX(ae, topY);
+      // Every edge spans the scanbeam, so this matches topX() with one test. A vertical
+      // edge has a dx of zero and gets bot.x from the formula.
+      let x: number;
+      if (topY === ae.top.y) {
+        x = ae.top.x;
+        ae.nextAtTop = null;
+        if (tail === null) this.topEdges = ae;
+        else tail.nextAtTop = ae;
+        tail = ae;
+      } else {
+        x = ae.bot.x + InternalClipper.roundToEven(ae.dx * (topY - ae.bot.y));
+      }
       ae.curX = x;
       // NB don't update ae.curr.Y yet (see AddNewIntersectNode)
-      if (x < prevX) inverted = true;
-      prevX = x;
+      if (x < maxX) this.addToSelWindow(ae, i, maxX);
+      else maxX = x;
       ae = ae.nextInAEL;
+      i++;
     }
-    return inverted;
+    return this.selLo.length > 0;
   }
 
   private doMaxima(ae: Active): Active | null {
@@ -2259,24 +2470,6 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
     this.intersectList.push(node);
   }
 
-  private extractFromSEL(ae: Active): Active | null {
-    const res = ae.nextInSEL;
-    if (res !== null) {
-      res.prevInSEL = ae.prevInSEL;
-    }
-    ae.prevInSEL!.nextInSEL = res;
-    return res;
-  }
-
-  private insert1Before2InSEL(ae1: Active, ae2: Active): void {
-    ae1.prevInSEL = ae2.prevInSEL;
-    if (ae1.prevInSEL !== null) {
-      ae1.prevInSEL.nextInSEL = ae1;
-    }
-    ae1.nextInSEL = ae2;
-    ae2.prevInSEL = ae1;
-  }
-
   private getCurrYMaximaVertexOpen(ae: Active): Vertex | null {
     let result = ae.vertexTop;
     if (ae.windDx > 0) {
@@ -2336,7 +2529,9 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
 
   // (the search always starts from the first edge, as in C++: joined edges are kept
   // together even out of curX order, so a later starting point can skip the right place)
-  private insertLeftEdge(ae: Active): void {
+  // finger is the left bound inserted just before ae at the same y. The scan resumes there when it and its
+  // predecessor lie strictly left of ae, since only a skipped join partner can precede the finger with a larger curX
+  private insertLeftEdge(ae: Active, finger: Active | null): void {
     if (this.actives === null) {
       ae.prevInAEL = null;
       ae.nextInAEL = null;
@@ -2348,6 +2543,8 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       this.actives = ae;
     } else {
       let ae2 = this.actives;
+      if (finger !== null && finger.curX < ae.curX &&
+        (finger.prevInAEL === null || finger.prevInAEL.curX < ae.curX)) ae2 = finger;
       while (ae2.nextInAEL !== null && this.isValidAelOrder(ae2.nextInAEL, ae)) {
         ae2 = ae2.nextInAEL;
       }
@@ -3284,9 +3481,8 @@ private setOwner(outrec: OutRec, newOwner: OutRec, outrecIsNew: boolean = false)
         ClipperBase.ptsReallyClose(op.pt, op.prev.pt));
   }
 
-  // TS: keepSmall is set for a ring with no rounded point, whose very small triangle is a path like any other
-  protected static buildPath(op: OutPt | null, reverse: boolean, isOpen: boolean, path: Path64,
-    keepSmall: boolean = false): boolean {
+  // TS: cleanCollinear has already dropped the very small triangles that are leftovers of rounding
+  protected static buildPath(op: OutPt | null, reverse: boolean, isOpen: boolean, path: Path64): boolean {
     if (op === null || op.next === op || (!isOpen && op.next === op.prev)) return false;
     path.length = 0;
 
@@ -3315,7 +3511,7 @@ private setOwner(outrec: OutRec, newOwner: OutRec, outrecIsNew: boolean = false)
       }
     }
 
-    return path.length !== 3 || isOpen || keepSmall || !ClipperBase.isVerySmallTriangle(op2);
+    return true;
   }
 
 protected buildPaths(solutionClosed: Paths64, solutionOpen: Paths64): boolean {
@@ -3338,7 +3534,7 @@ protected buildPaths(solutionClosed: Paths64, solutionOpen: Paths64): boolean {
       this.cleanCollinear(outrec);
       // closed paths should always return a Positive orientation
       // except when ReverseSolution == true
-      if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path, !outrec.hasRoundedPt)) {
+      if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path)) {
           solutionClosed.push(path);
         }
       }
@@ -3377,7 +3573,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
     if (!Rect64Utils.isEmpty(outrec.bounds)) return true;
     this.cleanCollinear(outrec);
     if (outrec.pts === null ||
-      !ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, outrec.path, !outrec.hasRoundedPt)) {
+      !ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, outrec.path)) {
         return false;
     }
     outrec.bounds = InternalClipper.getBounds(outrec.path);
@@ -3583,17 +3779,40 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
   protected cleanCollinear(outrec: OutRec | null): void {
     outrec = this.getRealOutRec(outrec);
     
-    if (outrec === null || outrec.isOpen) return;
+    if (outrec === null || outrec.isOpen || outrec.isCleaned) return;
+    outrec.isCleaned = true;
 
-    if (!this.isValidClosedPath(outrec.pts, outrec)) {
+    if (!ClipperBase.isValidClosedPath(outrec.pts)) {
       outrec.pts = null;
       outrec.isDisposed = true;
       return;
     }
 
+    if (!this.removeCollinear(outrec)) return;
+    // TS: a split's rounded crossing can put points of what is left on a line, down to a ring without area, so what
+    // a split leaves is cleaned again. C++ cleans once and returns such a ring
+    while (this.fixSelfIntersects(outrec)) {
+      if (outrec.pts === null) return;
+      const wasTriangle = outrec.pts.prev === outrec.pts.next!.next;
+      if (!this.removeCollinear(outrec)) return;
+      // the points taken off enclosed no area, so a ring they leave as a triangle is the region it was and is kept
+      if (!wasTriangle && outrec.pts!.prev === outrec.pts!.next!.next) return;
+    }
+
+    // TS: a very small triangle, whether the sweep, the cleaning above or a split left it, is dropped as a leftover of
+    // rounding only when its ring has a rounded point and the input shows no region there
+    const op = outrec.pts;
+    if (op !== null && outrec.hasRoundedPt && ClipperBase.isVerySmallTriangle(op) && !this.isRegionOfInput(op, outrec)) {
+      outrec.pts = null;
+      outrec.isDisposed = true;
+    }
+  }
+
+  // removes the ring's collinear points, and returns false when that leaves no ring
+  private removeCollinear(outrec: OutRec): boolean {
     let startOp = outrec.pts!;
     let op2: OutPt | null = startOp;
-    
+
     while (true) {
       // NB if preserveCollinear == true, then only remove 180 deg. spikes
       if (op2 !== null && InternalClipper.isCollinear(op2.prev.pt, op2.pt, op2.next!.pt) &&
@@ -3606,10 +3825,10 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
           outrec.pts = op2.prev;
         }
         op2 = this.disposeOutPt(op2!);
-        if (!this.isValidClosedPath(op2, outrec)) {
+        if (!ClipperBase.isValidClosedPath(op2)) {
           outrec.pts = null;
           outrec.isDisposed = true;
-          return;
+          return false;
         }
         startOp = op2!;
         continue;
@@ -3618,14 +3837,271 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
       op2 = op2.next!;
       if (op2 === startOp) break;
     }
-    
-    this.fixSelfIntersects(outrec);
+    return true;
   }
 
-  // TS: a very small triangle is dropped as a leftover of rounding only when its ring has a rounded point
-  private isValidClosedPath(op: OutPt | null, outrec: OutRec): boolean {
-    return op !== null && op.next !== op && op.next !== op.prev &&
-      (!outrec.hasRoundedPt || !ClipperBase.isVerySmallTriangle(op));
+  private static isValidClosedPath(op: OutPt | null): boolean {
+    return op !== null && op.next !== op && op.next !== op.prev;
+  }
+
+  // TS: whether a very small triangle is a region of the input. It must have room for a point 0.7 from each side,
+  // about as far as rounding moves a point. Then it is one when a side is an input edge, and otherwise the windings
+  // at its centroid decide. A triangle met while resolveRegions cleans the rings is kept for it to decide
+  private isRegionOfInput(op: OutPt, outrec: OutRec): boolean {
+    const a = op.pt, b = op.next!.pt, c = op.prev.pt;
+    const bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y;
+    if (Math.abs(bx * cy - by * cx) < 0.7 * (Math.hypot(bx, by) + Math.hypot(cx, cy) + Math.hypot(cx - bx, cy - by))) return false;
+    if (this.hasInputSide(a, b, c)) return true;
+
+    if (this.pendingRegions !== null) {
+      this.pendingRegions.push(outrec);
+      return true;
+    }
+    return this.resolveRegions(outrec);
+  }
+
+  // TS: decides the very small triangles that no input edge decides, and returns the answer for the first. A triangle
+  // is a region when at its centroid the input is filled as the triangle claims and the other rings leave that for
+  // it to say: none around an outer triangle, one outer ring around a hole. The other rings are cleaned first so
+  // that they are as they will be returned, which finds the rest of these triangles. Then one pass over the input
+  // and one over the rings serve them all, each edge going only to the centroids at its height
+  private resolveRegions(first: OutRec): boolean {
+    const pending: OutRec[] = [first];
+    this.pendingRegions = pending;
+    // cleaning a ring can add rings to the list
+    for (let i = 0; i < this.outrecList.length; i++) {
+      const ring = this.outrecList[i];
+      if (ring.pts !== null && !ring.isOpen) this.cleanCollinear(ring);
+    }
+    this.pendingRegions = null;
+
+    const regions: RegionQuery[] = [];
+    for (const ring of pending) regions.push(new RegionQuery(ring));
+    const grid = new RegionGrid(regions);
+
+    // a closed path winds only around the centroids within its bounds
+    const bounds: Rect64 = { left: 0, top: 0, right: 0, bottom: 0 };
+    const scratch: RegionQuery[] = [];
+
+    // a path is met at each of its local minima and walked at the first
+    const walked = new Set<Vertex>();
+    for (const lm of this.minimaList) {
+      const start = lm.vertex;
+      if (lm.isOpen || walked.has(start)) continue;
+      bounds.left = bounds.right = start.pt.x;
+      bounds.top = bounds.bottom = start.pt.y;
+      let v = start;
+      do {
+        if ((v.flags & VertexFlags.LocalMin) !== VertexFlags.None) walked.add(v);
+        ClipperBase.growBounds(bounds, v.pt);
+        v = v.next!;
+      } while (v !== start);
+      const near = grid.within(bounds, scratch);
+      if (near.length === 0) continue;
+      const pathType = lm.polytype === PathType.Subject ? 0 : 1;
+      do {
+        ClipperBase.windAround(near, v.pt, v.next!.pt, pathType, null);
+        v = v.next!;
+      } while (v !== start);
+    }
+
+    const isPending = new Set(pending);
+    for (const ring of this.outrecList) {
+      const start = ring.pts;
+      if (start === null || ring.isOpen || isPending.has(ring)) continue;
+      bounds.left = bounds.right = start.pt.x;
+      bounds.top = bounds.bottom = start.pt.y;
+      let op = start;
+      do {
+        ClipperBase.growBounds(bounds, op.pt);
+        op = op.next!;
+      } while (op !== start);
+      const near = grid.within(bounds, scratch);
+      if (near.length === 0) continue;
+      do {
+        ClipperBase.windAround(near, op.pt, op.next!.pt, 2, null);
+        op = op.next!;
+      } while (op !== start);
+    }
+
+    // a triangle that is kept counts as a ring around the centroids of those after it
+    let result = false;
+    for (const region of regions) {
+      const ring = region.ring;
+      if (this.isRegionAtCentroid(region)) {
+        if (ring === first) result = true;
+        const a = ring.pts!.pt, b = ring.pts!.next!.pt, c = ring.pts!.prev.pt;
+        bounds.left = bounds.right = a.x;
+        bounds.top = bounds.bottom = a.y;
+        ClipperBase.growBounds(bounds, b);
+        ClipperBase.growBounds(bounds, c);
+        const near = grid.within(bounds, scratch);
+        ClipperBase.windAround(near, a, b, 2, ring);
+        ClipperBase.windAround(near, b, c, 2, ring);
+        ClipperBase.windAround(near, c, a, 2, ring);
+      } else {
+        ring.pts = null;
+        ring.isDisposed = true;
+      }
+    }
+    return result;
+  }
+
+  private isRegionAtCentroid(region: RegionQuery): boolean {
+    if (Number.isNaN(region.subj) || Number.isNaN(region.clip)) return false;
+    // closed paths are wound positive around what they fill, and holes negative
+    if (region.others !== (region.isOuter ? 0 : 1)) return false;
+
+    const inSubj = this.isFilledWinding(region.subj), inClip = this.isFilledWinding(region.clip);
+    switch (this.cliptype) {
+      case ClipType.Intersection: return (inSubj && inClip) === region.isOuter;
+      case ClipType.Union: return (inSubj || inClip) === region.isOuter;
+      case ClipType.Difference: return (inSubj && !inClip) === region.isOuter;
+      case ClipType.Xor: return (inSubj !== inClip) === region.isOuter;
+      default: return false;
+    }
+  }
+
+  private static growBounds(bounds: Rect64, pt: Point64): void {
+    if (pt.x < bounds.left) bounds.left = pt.x;
+    else if (pt.x > bounds.right) bounds.right = pt.x;
+    if (pt.y < bounds.top) bounds.top = pt.y;
+    else if (pt.y > bounds.bottom) bounds.bottom = pt.y;
+  }
+
+  // TS: adds the winding of the edge from p to n around each centroid at a height the edge reaches, to the subject
+  // (0), clip (1) or ring (2) count. The regions are sorted by height
+  private static windAround(regions: RegionQuery[], p: Point64, n: Point64, count: number, self: OutRec | null): void {
+    const yMin = p.y < n.y ? p.y : n.y, yMax = p.y < n.y ? n.y : p.y;
+    let i = 0;
+    let end = regions.length;
+    while (i < end) {
+      const mid = (i + end) >>> 1;
+      if (regions[mid].height < yMin) i = mid + 1;
+      else end = mid;
+    }
+    for (; i < regions.length && regions[i].height <= yMax; i++) {
+      const region = regions[i];
+      if (region.ring === self) continue;
+      const py = 3 * (p.y - region.ay), ny = 3 * (n.y - region.ay), qy = region.qy;
+      const px = 3 * (p.x - region.ax), nx = 3 * (n.x - region.ax), qx = region.qx;
+      let wind: number;
+      // an edge that crosses the centroid's height wholly to one side of it needs no more than its direction
+      const crosses = (py <= qy) !== (ny <= qy);
+      if (crosses && px < qx && nx < qx) continue;
+      if (crosses && px > qx && nx > qx && px <= Number.MAX_SAFE_INTEGER && nx <= Number.MAX_SAFE_INTEGER) {
+        wind = ny > py ? 1 : -1;
+      } else {
+        wind = ClipperBase.edgeWinding(px, py, nx, ny, qx, qy);
+        if (wind === 0) continue;
+      }
+      if (count === 0) region.subj += wind;
+      else if (count === 1) region.clip += wind;
+      else region.others += wind;
+    }
+  }
+
+  // TS: whether some closed input path has an edge between two of these three points. The first few triangles of a
+  // run read through the input, which costs less than indexing it when there are no more of them
+  private hasInputSide(a: Point64, b: Point64, c: Point64): boolean {
+    if (this.inputTable === null) {
+      if (this.inputSideScans++ >= 4) {
+        this.indexInputVertices();
+      } else {
+        for (const lm of this.minimaList) {
+          if (lm.isOpen) continue;
+          // each closed path's edges run from one local minimum to the next
+          let v = lm.vertex;
+          do {
+            const pt = v.pt, next = v.next!.pt;
+            if (ClipperBase.isOneOf(pt, a, b, c) && ClipperBase.isOneOf(next, a, b, c) &&
+              (pt.x !== next.x || pt.y !== next.y)) return true;
+            v = v.next!;
+          } while ((v.flags & VertexFlags.LocalMin) === VertexFlags.None);
+        }
+        return false;
+      }
+    }
+    return this.isInputEdge(a, b) || this.isInputEdge(b, c) || this.isInputEdge(c, a);
+  }
+
+  private static isOneOf(pt: Point64, a: Point64, b: Point64, c: Point64): boolean {
+    return (pt.x === a.x && pt.y === a.y) || (pt.x === b.x && pt.y === b.y) || (pt.x === c.x && pt.y === c.y);
+  }
+
+  private static hashPoint(pt: Point64): number {
+    return Math.imul(pt.x | 0, 73856093) ^ Math.imul(pt.y | 0, 19349663) ^
+      Math.imul((pt.x / 4294967296) | 0, 83492791) ^ Math.imul((pt.y / 4294967296) | 0, 2654435761);
+  }
+
+  // TS: the vertices of the closed input paths in a hash table by point, at least half empty
+  private indexInputVertices(): void {
+    const vertices = this.inputVertices;
+    vertices.length = 0;
+    for (const lm of this.minimaList) {
+      if (lm.isOpen) continue;
+      let v = lm.vertex;
+      do {
+        vertices.push(v);
+        v = v.next!;
+      } while ((v.flags & VertexFlags.LocalMin) === VertexFlags.None);
+    }
+
+    let size = 16;
+    while (size < 2 * vertices.length) size *= 2;
+    const table = new Int32Array(size).fill(-1);
+    const mask = size - 1;
+    for (let i = 0; i < vertices.length; i++) {
+      let slot = ClipperBase.hashPoint(vertices[i].pt) & mask;
+      while (table[slot] !== -1) slot = (slot + 1) & mask;
+      table[slot] = i;
+    }
+    this.inputTable = table;
+  }
+
+  // TS: whether some closed input path has an edge between these two points
+  private isInputEdge(pt1: Point64, pt2: Point64): boolean {
+    const vertices = this.inputVertices;
+    const table = this.inputTable!;
+    const mask = table.length - 1;
+    for (let slot = ClipperBase.hashPoint(pt1) & mask; table[slot] !== -1; slot = (slot + 1) & mask) {
+      const v = vertices[table[slot]];
+      if (v.pt.x !== pt1.x || v.pt.y !== pt1.y) continue;
+      const prev = v.prev!.pt, next = v.next!.pt;
+      if ((prev.x === pt2.x && prev.y === pt2.y) || (next.x === pt2.x && next.y === pt2.y)) return true;
+    }
+    return false;
+  }
+
+  private isFilledWinding(wind: number): boolean {
+    switch (this.fillrule) {
+      case FillRule.EvenOdd: return (wind & 1) !== 0;
+      case FillRule.NonZero: return wind !== 0;
+      case FillRule.Positive: return wind > 0;
+      default: return wind < 0;
+    }
+  }
+
+  // TS: the winding the edge from p to n adds around q, or NaN when q is on the edge or the coordinates are too
+  // large to tell
+  private static edgeWinding(px: number, py: number, nx: number, ny: number, qx: number, qy: number): number {
+    if ((py <= qy) === (ny <= qy)) {
+      return py === qy && ny === qy && (px <= qx) !== (nx < qx) ? NaN : 0;
+    }
+    const dx1 = nx - px, dy1 = ny - py, dx2 = qx - nx, dy2 = qy - ny;
+    let side: number;
+    // below 2^26 the products are exact
+    if (dx1 < 67108864 && dx1 > -67108864 && dy1 < 67108864 && dy1 > -67108864 &&
+      dx2 < 67108864 && dx2 > -67108864 && dy2 < 67108864 && dy2 > -67108864) {
+      const cross = dx1 * dy2 - dy1 * dx2;
+      side = cross > 0 ? 1 : cross < 0 ? -1 : 0;
+    } else {
+      if (!Number.isSafeInteger(px) || !Number.isSafeInteger(py) || !Number.isSafeInteger(nx) ||
+        !Number.isSafeInteger(ny)) return NaN;
+      side = InternalClipper.crossProductSign({ x: px, y: py }, { x: nx, y: ny }, { x: qx, y: qy });
+    }
+    if (side === 0) return NaN;
+    return (ny > py) === (side > 0) ? side : 0;
   }
 
   private disposeOutPt(op: OutPt): OutPt | null {
@@ -3635,12 +4111,14 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
     return result;
   }
 
-  private fixSelfIntersects(outrec: OutRec): void {
+  // TS: returns whether it split the ring
+  private fixSelfIntersects(outrec: OutRec): boolean {
     let op2 = outrec.pts!;
     if (op2.prev === op2.next!.next) {
-      return; // because triangles can't self-intersect
+      return false; // because triangles can't self-intersect
     }
-    
+
+    let split = false;
     while (true) {
       if (op2.next && op2.next.next && 
           this.boundingBoxesOverlap(op2.prev.pt, op2.pt, op2.next.pt, op2.next.next.pt) &&
@@ -3649,7 +4127,8 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
             outrec.pts = outrec.pts!.prev;
           }
           this.doSplitOp(outrec, op2);
-          if (outrec.pts === null) return;
+          split = true;
+          if (outrec.pts === null) return true;
           op2 = outrec.pts;
           if (op2.prev === op2.next!.next) break;
           continue;
@@ -3658,6 +4137,7 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
       op2 = op2.next!;
       if (op2 === outrec.pts) break;
     }
+    return split;
   }
 
 private doSplitOp(outrec: OutRec, splitOp: OutPt): void {
@@ -4067,7 +4547,7 @@ export class ClipperD extends ClipperBase {
         this.cleanCollinear(outrec);
         // closed paths should always return a Positive orientation
         // except when ReverseSolution == true
-        if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path, !outrec.hasRoundedPt)) {
+        if (ClipperBase.buildPath(outrec.pts, this.reverseSolution, false, path)) {
           solutionClosed.push(this.scalePathDFromInt(path, this.invScale));
         }
       }
