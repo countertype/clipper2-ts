@@ -3,7 +3,7 @@
 // Ported from PolyClipping/Clipper2 CPP/Tests/TestOffsets.cpp, with its inputs and
 // expected values. The test names give the upstream test and issue.
 import { describe, test, expect } from 'vitest';
-import { Clipper, ClipperOffset, JoinType, EndType, type Path64, type Paths64, type PathsD } from '../src';
+import { Clipper, ClipperOffset, InternalClipper, JoinType, EndType, FillRule, PointInPolygonResult, type Path64, type Paths64, type PathsD } from '../src';
 
 interface Pt { x: number; y: number }
 
@@ -431,6 +431,270 @@ describe('offset tests ported from upstream TestOffsets.cpp', () => {
     // adding this single-point path must not change how the triangle is offset
     const solution2 = Clipper.inflatePaths([subject1, [{ x: 0, y: 20 }]], 2, JoinType.Miter, EndType.Polygon);
     expect(Math.abs(Clipper.areaPaths(solution2))).toBe(122 + 16); // the point becomes a separate 4x4 square
+  });
+
+  test('TestOffsetsNearReversedConcaveJoins', () => {
+    // shrinking a needle far past its width must leave nothing, whatever its tip joins add
+    const needle: Paths64 = [Clipper.makePath([0,0, 100,0, 50,1])];
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Bevel, EndType.Polygon)).toEqual([]);
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Miter, EndType.Polygon, 200)).toEqual([]);
+    expect(Clipper.inflatePaths(needle, -10000, JoinType.Round, EndType.Polygon, 2, 10000)).toEqual([]);
+
+    // growing an outer far past the width of its needle-shaped hole must close the hole
+    const needleHole: Paths64 = [
+      Clipper.makePath([-50000,-50000, 50000,-50000, 50000,50000, -50000,50000]),
+      Clipper.makePath([0,-1000, 0,-999, 25,-1000]),
+    ];
+    expect(Clipper.inflatePaths(needleHole, 10000, JoinType.Bevel, EndType.Polygon)).toHaveLength(1);
+
+    // an exact reversal is not concave, so it keeps its round cap
+    const flat = Clipper.inflatePaths([Clipper.makePath([6,8, 9,12, 0,0])], 10, JoinType.Round, EndType.Polygon);
+    expect(flat).toHaveLength(1);
+    expect(InternalClipper.pointInPolygon({ x: 12, y: 16 }, flat[0])).toBe(PointInPolygonResult.IsInside);
+  });
+
+  // The out of range tests are adapted: the coordinate limit here is Number.MAX_SAFE_INTEGER where upstream's is 2^61
+  // and a failure throws a RangeError where upstream sets range_error_i.
+
+  test('TestOffsetsArcStepsOutOfRange', () => {
+    // so tight an arc tolerance on so large a delta needs more arc steps than an int holds
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+
+    for (const paths of [square, point]) {
+      const co = new ClipperOffset(2, 2 ** -26);
+      co.addPaths(paths, JoinType.Round, EndType.Polygon);
+      const solution: Paths64 = [];
+      expect(() => co.execute(2 ** 33, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    }
+  });
+
+  test('TestOffsetsDeltaOutOfRange', () => {
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    const line: Paths64 = [Clipper.makePath([0,0, 1000,0])];
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+    type DeltaCallback = (path: Path64, norms: unknown, j: number, k: number) => number;
+
+    const expectRangeError = (paths: Paths64, endType: EndType, cb: DeltaCallback | null, delta: number): void => {
+      const co = new ClipperOffset();
+      co.addPaths(paths, JoinType.Miter, endType);
+      const solution: Paths64 = [];
+      expect(() => cb ? co.executeWithCallback(cb, solution) : co.execute(delta, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    };
+
+    // every delta entry point must report the same range error
+    for (const delta of [2 ** 53, -(2 ** 53), Infinity, -Infinity, NaN]) {
+      expectRangeError(square, EndType.Polygon, null, delta);
+      expectRangeError(square, EndType.Polygon, () => delta, delta);
+      expectRangeError(line, EndType.Butt, (_p, _n, j) => j ? 10 : delta, delta);
+      expectRangeError(line, EndType.Butt, (_p, _n, j) => j ? delta : 10, delta);
+      expectRangeError(point, EndType.Polygon, () => delta, delta);
+    }
+
+    // a delta in range with a large miter limit can still carry points past the limit
+    for (const [triangle, miterLimit] of [[[0,-1, 8,0, 0,1], 9], [[-12,0, 12,0, 0,5], 6]] as [number[], number][]) {
+      const co = new ClipperOffset(miterLimit);
+      co.addPaths([Clipper.makePath(triangle)], JoinType.Miter, EndType.Polygon);
+      const solution: Paths64 = [];
+      expect(() => co.execute(2 ** 52, solution)).toThrow(RangeError);
+      expect(solution).toEqual([]);
+    }
+  });
+
+  test('TestOffsetsDeltaCallbackStopsAfterError', () => {
+    // once a delta fails, neither the rest of its path, its end cap nor the other paths ask again
+    const paths: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000]), [{ x: 2000, y: 0 }]];
+    let calls = 0;
+    const co = new ClipperOffset();
+    co.addPaths(paths, JoinType.Miter, EndType.Butt);
+    const solution: Paths64 = [];
+    expect(() => co.executeWithCallback((_p, _n, j) => {
+      ++calls;
+      return j === 1 ? NaN : 10;
+    }, solution)).toThrow(RangeError);
+    expect(solution).toEqual([]);
+    expect(calls).toBe(2);
+  });
+
+  test('TestOffsetsEllipseStepsOutOfRange', () => {
+    // at half a unit of accuracy, a circle of radius 2^60 needs 3.4e9 steps
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 60)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 2 ** 60)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, Infinity, 0, 4)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, NaN)).toEqual([]);
+
+    // TS: the limit is 2^22 steps, which a radius of about 1.78e12 reaches
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2e12)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 2e12)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 1e10)).toHaveLength(314159);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 1e10)).toHaveLength(314159);
+    // a step count that is given is used as it is
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2e12, 0, 8)).toHaveLength(8);
+
+    // an integral ellipse's points must lie within the coordinate range
+    expect(Clipper.ellipse({ x: 1023, y: 0 }, 2 ** 53 - 1023, 1, 4)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 53, 1, 4)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 53 - 256, 1, 4)).toHaveLength(4);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 1, 2 ** 53, 4)).toEqual([]);
+
+    expect(Clipper.ellipse({ x: NaN, y: 0 }, 10)).toEqual([]);
+
+    // a point's circle that passes the limit fails the offset
+    // (upstream's case of a point's circle with too many steps needs a delta beyond the limit here)
+    expect(() => Clipper.inflatePaths([[{ x: 2 ** 52, y: 0 }]], 2 ** 52, JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+  });
+
+  test('an arc of more than 2^22 steps fails the offset', () => {
+    // TS: C++ allows 2^31 - 1 steps. A full circle takes pi / acos(1 - arcTolerance / delta) steps, capped at pi * delta
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    // at this tolerance a full circle takes 22 million steps, and each quarter circle at the square's corners 5.5 million
+    const delta = 2 ** 40;
+    for (const paths of [point, square]) {
+      expect(() => Clipper.inflatePaths(paths, delta, JoinType.Round, EndType.Polygon, 2.0, delta * 1e-14)).toThrow(RangeError);
+    }
+
+    // degrees at 7 decimal places: a buffer of 1 degree with an arc tolerance of one unit takes 7,025 steps a circle
+    const degree = 1e7;
+    const geo = Clipper.inflatePaths([[{ x: -1223321000, y: 474500000 }]], degree, JoinType.Round, EndType.Polygon, 2.0, 1);
+    expect(geo).toHaveLength(1);
+    expect(geo[0].length).toBe(7025);
+  });
+
+  test('TestOffsetsInputOutOfRange', () => {
+    // input beyond the limit fails, even a point that a negative delta leaves out
+    const co = new ClipperOffset();
+    expect(() => co.addPaths([[{ x: 2 ** 53 + 1000, y: 0 }]], JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+    expect(() => Clipper.inflatePaths([[{ x: 2 ** 53 + 1000, y: 0 }]], -16, JoinType.Round, EndType.Polygon)).toThrow(RangeError);
+
+    // input at the limit is offset when the result stays within it
+    const o = Number.MAX_SAFE_INTEGER;
+    const square: Paths64 = [[{ x: o - 1000, y: 0 }, { x: o, y: 0 }, { x: o, y: 1000 }, { x: o - 1000, y: 1000 }]];
+    expect(Clipper.inflatePaths(square, -10, JoinType.Miter, EndType.Polygon)).toHaveLength(1);
+    expect(Clipper.areaPaths(Clipper.inflatePaths(square, 0.25, JoinType.Miter, EndType.Polygon))).toBe(1000000);
+  });
+
+  test('TestOffsetsNonNegativeInputKeepsRegion', () => {
+    const offset = (paths: Paths64, joinType: JoinType, delta: number, nonNegative: boolean, arcTolerance = 0): Paths64 => {
+      const co = new ClipperOffset(2.0, arcTolerance);
+      expect(co.nonNegativeInput).toBe(false);
+      co.nonNegativeInput = nonNegative;
+      co.addPaths(paths, joinType, EndType.Polygon);
+      const solution: Paths64 = [];
+      co.execute(delta, solution);
+      return solution;
+    };
+
+    // axis-aligned teeth and an integer delta make every crossing exact
+    const combCoords = [0,0, 450,0, 450,300];
+    for (let x = 400; x >= 0; x -= 100) combCoords.push(x,300, x,100, x - 50,100, x - 50,300);
+    combCoords.length -= 4;
+    const comb = Clipper.makePath(combCoords);
+    const hole = Clipper.makePath([200,15, 200,85, 320,85, 320,55, 260,55, 260,15]);
+    const combOn = offset([comb, hole], JoinType.Round, 10, true);
+    expect(Clipper.xor(combOn, offset([comb, hole], JoinType.Round, 10, false), FillRule.NonZero)).toEqual([]);
+
+    // the bend's offset edges cross at (111.55, 123.1), unless arc steps beyond a quarter turn disable the crossing
+    const bend: Paths64 = [Clipper.makePath([0,0, 200,0, 200,100, 100,100, 70,140, 0,140])];
+    const crossed = offset(bend, JoinType.Round, 23.1, true);
+    expect(crossed).toHaveLength(1);
+    expect(crossed[0]).toContainEqual({ x: 112, y: 123, z: 0 });
+    expect(offset(bend, JoinType.Round, 23.1, false)[0]).not.toContainEqual({ x: 112, y: 123, z: 0 });
+    expect(offset(bend, JoinType.Round, 23.1, true, 23.1)).toEqual(offset(bend, JoinType.Round, 23.1, false, 23.1));
+
+    // each corner of the hole needs 11 units of its 15-unit edges, so two corners can't share one
+    const narrowHole: Paths64 = [Clipper.makePath([0,0, 100,0, 100,100, 0,100]), Clipper.makePath([40,40, 40,55, 55,55, 55,40])];
+    expect(offset(narrowHole, JoinType.Round, 10, true)).toHaveLength(1);
+
+    // a join with an edge reaching where doubles are coarser than a unit keeps its loop
+    // TS: that is beyond 2^52 here, and within the safe integer limit that input must keep to
+    const far = 3 * 2 ** 51, side = 4096;
+    const reachFar: Paths64 = [[{ x: side, y: 0 }, { x: 0, y: 0 }, { x: -far, y: far }, { x: -far - side, y: far },
+      { x: -far - side, y: -side }, { x: side, y: -side }]];
+    expect(offset(reachFar, JoinType.Round, 320, true)).toEqual(offset(reachFar, JoinType.Round, 320, false));
+
+    // a group of another join type keeps every group's concave loops
+    const withSquare = (nonNegative: boolean): Paths64 => {
+      const co = new ClipperOffset();
+      co.nonNegativeInput = nonNegative;
+      co.addPaths(bend, JoinType.Round, EndType.Polygon);
+      co.addPath(Clipper.makePath([500,0, 600,0, 600,100, 500,100]), JoinType.Square, EndType.Polygon);
+      const solution: Paths64 = [];
+      co.execute(23.1, solution);
+      return solution;
+    };
+    expect(withSquare(true)).toEqual(withSquare(false));
+
+    // an edge too short to reach past its concave end, and a concave turn of more than 90 degrees, keep their loops
+    const shortEdge: Paths64 = [Clipper.makePath([5230,3140, 5270,3120, 3880,4160, 2000,0])];
+    const sharpTurn: Paths64 = [Clipper.makePath([297,198, 269,147, 287,186, 250,108])];
+    expect(offset(shortEdge, JoinType.Round, 474.5, true)).toEqual(offset(shortEdge, JoinType.Round, 474.5, false));
+    expect(offset(sharpTurn, JoinType.Round, 10, true)).toEqual(offset(sharpTurn, JoinType.Round, 10, false));
+  });
+
+  test('TestOffsetsClampToRange', () => {
+    // TS: the limit here is Number.MAX_SAFE_INTEGER, where C++ has MAX_COORD, and a failure throws
+    const limit = Number.MAX_SAFE_INTEGER;
+    const square: Paths64 = [Clipper.makePath([0,0, 1000,0, 1000,1000, 0,1000])];
+    const offset = (paths: Paths64, joinType: JoinType, delta: number, miterLimit = 2.0, arcTolerance = 0,
+      cb: ((path: Path64, norms: PathsD[number], j: number, k: number) => number) | null = null): Paths64 => {
+      const co = new ClipperOffset(miterLimit, arcTolerance);
+      expect(co.clampToRange).toBe(false);
+      co.clampToRange = true;
+      co.addPaths(paths, joinType, EndType.Polygon);
+      const solution: Paths64 = [];
+      if (cb) co.executeWithCallback(cb, solution);
+      else co.execute(delta, solution);
+      return solution;
+    };
+
+    // so tight an arc tolerance on so large a delta takes 2^20 steps per circle, where it throws without clamping
+    // (upstream also offsets a square this way; the point alone keeps this test short)
+    const point: Paths64 = [[{ x: 0, y: 0 }]];
+    const circle = offset(point, JoinType.Round, 2 ** 33, 2.0, 2 ** -26);
+    expect(circle).toHaveLength(1);
+    expect(circle[0].length).toBeLessThanOrEqual(2 ** 20 + 8);
+    expect(Clipper.areaPaths(circle) / (Math.PI * 2 ** 66)).toBeCloseTo(1, 9);
+    expect(() => Clipper.inflatePaths(point, 2 ** 33, JoinType.Round, EndType.Polygon, 2.0, 2 ** -26)).toThrow(RangeError);
+
+    // a delta beyond the limit keeps its sign at the limit, and the points past the limit saturate
+    const whole = { left: -limit, top: -limit, right: limit, bottom: limit };
+    for (const delta of [2 ** 54, Infinity]) {
+      expect(Clipper.getBoundsPaths(offset(square, JoinType.Miter, delta))).toEqual(whole);
+      expect(Clipper.getBoundsPaths(offset(square, JoinType.Miter, 0, 2.0, 0, () => delta))).toEqual(whole);
+      expect(offset(square, JoinType.Miter, -delta)).toEqual([]);
+    }
+
+    // a flat path grown by a callback keeps only what grew, and what grew past the limit saturates first
+    const line: Paths64 = [[{ x: limit - 1536, y: 0 }, { x: limit - 512, y: 0 }]];
+    const grown = offset(line, JoinType.Round, 0, 2.0, 0, () => 1024);
+    expect(grown.length).toBeGreaterThan(0);
+    expect(Clipper.getBoundsPaths(grown).right).toBe(limit);
+
+    // a NaN delta has no magnitude to clamp
+    const solution: Paths64 = [];
+    const co = new ClipperOffset();
+    co.clampToRange = true;
+    co.addPaths(square, JoinType.Miter, EndType.Polygon);
+    expect(() => co.execute(NaN, solution)).toThrow(RangeError);
+    expect(solution).toEqual([]);
+
+    // miters past the limit saturate on whichever side they leave
+    for (const [triangle, miterLimit, left] of [[[0,-1, 8,0, 0,1], 9, false], [[-12,0, 12,0, 0,5], 6, true],
+      [[0,-1, 2,0, 0,1], 3, false]] as [number[], number, boolean][]) {
+      const bounds = Clipper.getBoundsPaths(offset([Clipper.makePath(triangle)], JoinType.Miter, 2 ** 52, miterLimit));
+      expect(bounds.right).toBe(limit);
+      expect(bounds.left === -limit).toBe(left);
+    }
+
+    // a circle that fits beside the limit keeps its shape
+    const atOrigin = offset(point, JoinType.Round, 16);
+    expect(offset([[{ x: limit - 32, y: 0 }]], JoinType.Round, 16)).toEqual(Clipper.translatePaths(atOrigin, limit - 32, 0));
+
+    // a point's circle saturates too
+    expect(Clipper.getBoundsPaths(offset([[{ x: 1000, y: 0 }]], JoinType.Round, 2 ** 54)).right).toBe(limit);
   });
 
   test('TestOffsetsShrinkingNearlyFlatJoins (upstream #20)', () => {

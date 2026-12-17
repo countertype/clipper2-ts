@@ -1,6 +1,6 @@
 // Comprehensive Polygon Clipping Tests
 import { describe, test, expect } from 'vitest';
-import { Clipper64, ClipperD, ClipType, FillRule, Paths64, PathsD, Clipper, ClipperOffset, PolyTree64, InternalClipper } from '../src';
+import { Clipper64, ClipperD, ClipType, FillRule, Paths64, PathsD, Clipper, ClipperOffset, PolyTree64, InternalClipper, PointInPolygonResult, ReuseableDataContainer64, PathType } from '../src';
 import { TestDataParser } from './test-data-parser';
 
 describe('Comprehensive Polygon Clipping Tests', () => {
@@ -53,6 +53,10 @@ describe('Comprehensive Polygon Clipping Tests', () => {
           expect(countDiff).toBeLessThanOrEqual(2);
         } else if (isInList(testNum, [23, 45, 87, 102, 111, 113, 191])) {
           expect(countDiff).toBeLessThanOrEqual(1);
+        } else if (testNum === 185) {
+          // TS: one more than the reference, which drops a very small triangular hole of the input
+          // (PolyClipping/Clipper2 #27)
+          expect(countDiff).toBe(1);
         } else {
           if (countDiff !== 0) {
             console.log(`\nTest ${testNum} FAILED: expected ${testCase.expectedCount}, got ${measuredCount}, diff ${countDiff}`);
@@ -503,7 +507,7 @@ describe('sweep details that differed from upstream', () => {
     const solution: Paths64 = [];
     c.execute(ClipType.Union, FillRule.EvenOdd, solution);
     expect(solution.map(p => p.map(q => [q.x, q.y])))
-      .toEqual([[[2,0],[2,1],[3,1],[2,2],[2,1],[0,2],[1,1],[0,0]]]);
+      .toEqual([[[2,0],[2,1],[3,1],[2,2],[2,1],[1,1],[1,2],[0,2],[1,1],[0,0]]]);
   });
 
   test('a clipper run inside a Z callback does not disturb the one that called it', () => {
@@ -549,5 +553,107 @@ describe('degenerate input to the clipper', () => {
     const pt = Clipper.midPoint({ x: -1, y: -1 }, { x: 0, y: 0 });
     expect(isNegativeZero(pt.x) || isNegativeZero(pt.y)).toBe(false);
     expect(pt).toEqual({ x: 0, y: 0 });
+  });
+
+  // PolyClipping/Clipper2 #25
+  test('reusable data attached again gives the same result as its paths added again', () => {
+    const subject: Paths64 = [Clipper.makePath([0,0, 100,0, 100,100, 0,100])];
+    const clip: Paths64 = [Clipper.makePath([50,50, 150,50, 150,150, 50,150])];
+    const line: Paths64 = [Clipper.makePath([-20,70, 170,80])];
+    const data = new ReuseableDataContainer64();
+    data.addPaths(subject, PathType.Subject, false);
+    data.addPaths(line, PathType.Subject, true);
+    data.addPaths(clip, PathType.Clip, false);
+
+    for (const times of [2, 3]) {
+      const direct = new Clipper64(), reused = new Clipper64();
+      // cleared, the clipper takes the data as new
+      reused.addReuseableData(data);
+      reused.clear();
+      for (let i = 0; i < times; i++) {
+        direct.addSubject(subject);
+        direct.addOpenSubject(line);
+        direct.addClip(clip);
+        reused.addReuseableData(data);
+      }
+
+      for (const clipType of [ClipType.Intersection, ClipType.Union, ClipType.Difference, ClipType.Xor]) {
+        for (const fillRule of [FillRule.NonZero, FillRule.EvenOdd]) {
+          const expected: Paths64 = [], expectedOpen: Paths64 = [], actual: Paths64 = [], actualOpen: Paths64 = [];
+          direct.execute(clipType, fillRule, expected, expectedOpen);
+          reused.execute(clipType, fillRule, actual, actualOpen);
+          expect(actual).toEqual(expected);
+          expect(actualOpen).toEqual(expectedOpen);
+
+          const expectedTree = new PolyTree64(), actualTree = new PolyTree64();
+          direct.execute(clipType, fillRule, expectedTree, []);
+          reused.execute(clipType, fillRule, actualTree, []);
+          expect(Clipper.polyTreeToPaths64(actualTree)).toEqual(Clipper.polyTreeToPaths64(expectedTree));
+        }
+      }
+    }
+  });
+});
+
+describe('joins at a crossing, ported from upstream TestPolygons.cpp', () => {
+  test('TestDifferenceKeepsCornerWhereRingsJoin', () => {
+    // the edges into 10,6 bound one filled region but belong to different output rings when they are joined near
+    // 14,8. The ring must keep the corner at 10,6, and not run straight from 68,35 to 239,97
+    const subject: Paths64 = [Clipper.makePath([239,97, 10,6, 148,76]), Clipper.makePath([93,48, 86,44, 0,3, 19,17])];
+    const clip: Paths64 = [Clipper.makePath([92,48, 56,48, 6,0])];
+    const solution = Clipper.difference(subject, clip, FillRule.Negative);
+    expect(solution).toHaveLength(1);
+    expect(InternalClipper.pointInPolygon({ x: 107, y: 47 }, solution[0])).toBe(PointInPolygonResult.IsInside);
+  });
+
+  test('TestSelfClipKeepsConvergingEdges (upstream #22)', () => {
+    // the edges from 1,4 and 1,2 meet at 0,0 and lie half a unit apart at y = 2, where rounding gives them one x
+    const subject: Paths64 = [Clipper.makePath([0,0, 1,4, 1,2])];
+    expect(Math.abs(Clipper.areaPaths(Clipper.intersect(subject, subject, FillRule.NonZero)))).toBe(1);
+    expect(Clipper.xor(subject, subject, FillRule.NonZero)).toEqual([]);
+  });
+});
+
+describe('what a split of a self-crossing ring leaves is cleaned again', () => {
+  // a path doubles back at a spike: its two edges there lie on one line and run opposite ways
+  const spikes = (paths: Paths64): number => {
+    let count = 0;
+    for (const p of paths) {
+      for (let i = 0; i < p.length; i++) {
+        const a = p[(i + p.length - 1) % p.length], b = p[i], c = p[(i + 1) % p.length];
+        if ((b.x - a.x) * (c.y - b.y) === (b.y - a.y) * (c.x - b.x) &&
+          (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0) count++;
+      }
+    }
+    return count;
+  };
+
+  test('no spike is left where the crossing rounds onto the ring', () => {
+    // the split's crossing rounds to 125,154, on the line the ring then runs along from 126,154 to 128,154
+    const subject: Paths64 = [Clipper.makePath([4,9, 156,146, 106,158])];
+    const clip: Paths64 = [Clipper.makePath([160,155, 9,149, 117,170, 175,58]), Clipper.makePath([4,9, 156,146, 106,158]),
+      Clipper.makePath([89,168, 175,182, 67,117])];
+    const solution = Clipper.union(subject, clip, FillRule.Negative);
+    expect(solution).toHaveLength(1);
+    expect(spikes(solution)).toBe(0);
+    expect(solution[0].some(pt => pt.x === 126 && pt.y === 154)).toBe(false);
+
+    const subject2: Paths64 = [Clipper.makePath([17,6, 21,29, 1,20]), Clipper.makePath([20,3, 6,27, 11,27])];
+    const clip2: Paths64 = [Clipper.makePath([20,13, 0,12, 12,7]), Clipper.makePath([4,6, 29,20, 28,22, 7,5, 15,9, 17,28])];
+    expect(spikes(Clipper.xor(subject2, clip2, FillRule.Positive))).toBe(0);
+  });
+
+  test('no ring without area is left, so paths and PolyTree agree', () => {
+    // a split left the three points -294,1314 -288,1314 -291,1314 as a path, which a PolyTree dropped for its empty bounds
+    const subject: Paths64 = [Clipper.makePath([-715,1271, 846,1456, -35,191]), Clipper.makePath([1050,1453, -717,1270, 848,1457]),
+      Clipper.makePath([-697,1266, 864,1451, -17,186]), Clipper.makePath([-699,1265, -698,1266, 866,1452])];
+    const clip: Paths64 = [Clipper.makePath([1118,-738, 847,1457, -717,1271]), Clipper.makePath([1049,1453, -716,1270, -37,191]),
+      Clipper.makePath([1133,-744, 862,1451, -702,1265]), Clipper.makePath([1136,-743, 865,1452, -699,1266])];
+    const solution = Clipper.xor(subject, clip, FillRule.EvenOdd);
+    expect(solution.filter(p => Clipper.area(p) === 0)).toEqual([]);
+
+    const tree = new PolyTree64();
+    Clipper.booleanOpWithPolyTree(ClipType.Xor, subject, clip, tree, FillRule.EvenOdd);
+    expect(Clipper.polyTreeToPaths64(tree)).toHaveLength(solution.length);
   });
 });

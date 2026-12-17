@@ -644,13 +644,30 @@ export function stripDuplicates(path: Path64, isClosedPath: boolean): Path64 {
   return stripDuplicates64(path, isClosedPath);
 }
 
+interface PolyNode<P> {
+  readonly poly: P | null;
+  readonly count: number;
+  child(index: number): PolyNode<P>;
+}
+
+// A PolyTree nests as deep as its input does, so the nodes still to visit are kept in an array instead of recursing
+// once per level
+function addPolyNodePaths<P extends { readonly length: number }>(polyPath: PolyNode<P>, paths: P[]): void {
+  const waiting: PolyNode<P>[] = [polyPath];
+  while (waiting.length > 0) {
+    const node = waiting.pop()!;
+    if (node.poly && node.poly.length > 0) {
+      paths.push(node.poly);
+    }
+    // pushed last to first, so a node's subtree comes before its next sibling
+    for (let i = node.count - 1; i >= 0; i--) {
+      waiting.push(node.child(i));
+    }
+  }
+}
+
 function addPolyNodeToPaths(polyPath: PolyTree64, paths: Paths64): void {
-  if (polyPath.poly && polyPath.poly.length > 0) {
-    paths.push(polyPath.poly);
-  }
-  for (let i = 0; i < polyPath.count; i++) {
-    addPolyNodeToPaths(polyPath.child(i), paths);
-  }
+  addPolyNodePaths(polyPath, paths);
 }
 
 export function polyTreeToPaths64(polyTree: PolyTree64): Paths64 {
@@ -662,12 +679,7 @@ export function polyTreeToPaths64(polyTree: PolyTree64): Paths64 {
 }
 
 export function addPolyNodeToPathsD(polyPath: PolyPathD, paths: PathsD): void {
-  if (polyPath.poly && polyPath.poly.length > 0) {
-    paths.push(polyPath.poly);
-  }
-  for (let i = 0; i < polyPath.count; i++) {
-    addPolyNodeToPathsD(polyPath.child(i), paths);
-  }
+  addPolyNodePaths(polyPath, paths);
 }
 
 export function polyTreeToPathsD(polyTree: PolyTreeD): PathsD {
@@ -707,7 +719,9 @@ export function perpendicDistFromLineSqrd64(pt: Point64, line1: Point64, line2: 
 }
 
 function rdp(path: Path64, begin: number, end: number, epsSqrd: number, flags: boolean[]): void {
-  while (true) {
+  // A split can peel off a single point, so the first half goes on in place and the second half waits in an array
+  const waiting: number[] = [];
+  for (;;) {
     let idx = 0;
     let maxD = 0;
     while (end > begin && Point64Utils.equals(path[begin], path[end])) flags[end--] = false;
@@ -719,14 +733,24 @@ function rdp(path: Path64, begin: number, end: number, epsSqrd: number, flags: b
       idx = i;
     }
 
-    if (maxD <= epsSqrd) return;
-    flags[idx] = true;
-    if (idx > begin + 1) rdp(path, begin, idx, epsSqrd, flags);
-    if (idx < end - 1) {
-      begin = idx;
-      continue;
+    // A range with no point off its line ends here whatever the tolerance. A NaN one would split it at index 0,
+    // outside the range, and could come back to it forever
+    let done = idx === 0 || maxD <= epsSqrd;
+    if (!done) {
+      flags[idx] = true;
+      const first = idx > begin + 1;
+      const second = idx < end - 1;
+      if (first && second) waiting.push(idx, end);
+      if (first) end = idx;
+      else if (second) begin = idx;
+      else done = true;
     }
-    break;
+
+    if (done) {
+      if (waiting.length === 0) return;
+      end = waiting.pop()!;
+      begin = waiting.pop()!;
+    }
   }
 }
 
@@ -753,7 +777,9 @@ export function ramerDouglasPeuckerPaths(paths: Paths64, epsilon: number): Paths
 }
 
 function rdpD(path: PathD, begin: number, end: number, epsSqrd: number, flags: boolean[]): void {
-  while (true) {
+  // (as rdp)
+  const waiting: number[] = [];
+  for (;;) {
     let idx = 0;
     let maxD = 0;
     // (compared exactly, as in C++)
@@ -766,14 +792,22 @@ function rdpD(path: PathD, begin: number, end: number, epsSqrd: number, flags: b
       idx = i;
     }
 
-    if (maxD <= epsSqrd) return;
-    flags[idx] = true;
-    if (idx > begin + 1) rdpD(path, begin, idx, epsSqrd, flags);
-    if (idx < end - 1) {
-      begin = idx;
-      continue;
+    let done = idx === 0 || maxD <= epsSqrd;
+    if (!done) {
+      flags[idx] = true;
+      const first = idx > begin + 1;
+      const second = idx < end - 1;
+      if (first && second) waiting.push(idx, end);
+      if (first) end = idx;
+      else if (second) begin = idx;
+      else done = true;
     }
-    break;
+
+    if (done) {
+      if (waiting.length === 0) return;
+      end = waiting.pop()!;
+      begin = waiting.pop()!;
+    }
   }
 }
 
@@ -1044,10 +1078,15 @@ export function ellipse(center: Point64, radiusX: number, radiusY: number = 0, s
 }
 
 export function ellipseD(center: PointD, radiusX: number, radiusY: number = 0, steps: number = 0): PathD {
-  if (radiusX <= 0) return [];
   if (radiusY <= 0) radiusY = radiusX;
+  // as with a radius of zero, a radius that isn't finite gives no ellipse
+  if (!(radiusX > 0 && Number.isFinite(radiusX) && Number.isFinite(radiusY))) return [];
+
   if (steps <= 2) {
-    steps = Math.trunc(Math.PI * Math.sqrt((radiusX + radiusY) / 2)); // truncated, as in C++
+    // a half unit of accuracy needs this many steps, and a circle needing more than maxArcSteps can't be built
+    const needed = Math.PI * Math.sqrt((radiusX + radiusY) / 2);
+    if (!(needed <= InternalClipper.maxArcSteps)) return [];
+    steps = Math.trunc(needed); // truncated, as in C++
     if (steps < 3) steps = 3; // TS: C++ has no minimum
   }
 

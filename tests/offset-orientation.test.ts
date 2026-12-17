@@ -7,7 +7,7 @@
 // https://github.com/PolyClipping/Clipper2/issues/13
 import { describe, test, expect } from 'vitest';
 import {
-  Clipper, ClipperOffset, JoinType, EndType, PolyTree64,
+  Clipper, ClipperOffset, JoinType, EndType, PointInPolygonResult, PolyTree64,
   type Path64, type Paths64, type PathsD,
 } from '../src';
 
@@ -250,6 +250,11 @@ describe('offset orientation (PolyClipping/Clipper2 64a9ecc)', () => {
     const poking = makeSquare(80, 40, 40, true);
     expect(Clipper.areaPaths(Clipper.inflatePaths([outer, poking], 10, JoinType.Miter, EndType.Polygon)))
       .toBeLessThan(120 * 120);
+
+    // round joins keep the loops of its concave corners too, since nonNegativeInput is off by default
+    const rounded = Clipper.inflatePaths([outer, poking], 10, JoinType.Round, EndType.Polygon);
+    expect(rounded).toHaveLength(1);
+    expect(Clipper.pointInPolygon({ x: 115, y: 45 }, rounded[0])).toBe(PointInPolygonResult.IsInside);
   });
 
   test('a stray hole does not decide the orientation of another group', () => {

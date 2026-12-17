@@ -300,6 +300,35 @@ describe('rings that overlap by under a unit nest where the sweep closed them', 
     for (let i = 0; i < tree.count; i++) expect(tree.child(i).count).toBe(0);
   });
 
+  test('TestPolytreeHoles12', () => {
+    // a spike is split off the hole and discarded, and the small island must still nest in the hole, three levels down
+    const subject: Paths64 = [
+      Clipper.makePath([4661987,-3338246, -5139091,7063548, 1881207,4751949]),
+      Clipper.makePath([-1632099,3341729, -1632028,3340963, -1632028,3340964, -1632100,3341728]),
+      Clipper.makePath([114,24, -944,-209, 112,26]),
+      Clipper.makePath([-457,3365, -207,2965, -707,2965]),
+    ];
+    const clip: Paths64 = [
+      Clipper.makePath([-9273705,308667, -1632049,3341562, -1853707,-1171336, 3483452,-2087477, 4051333,-2690164]),
+    ];
+    const tree = runTree(ClipType.Union, FillRule.Negative, subject, clip);
+    let deepest: PolyTree64 | PolyPath64 = tree;
+    let level = 0;
+    for (let deeper = true; deeper;) {
+      deeper = false;
+      for (let i = 0; i < deepest.count; i++) {
+        const child = deepest.child(i);
+        if (InternalClipper.pointInPolygon({ x: 2, y: 1 }, child.polygon!) === PointInPolygonResult.IsInside) {
+          deepest = child;
+          level++;
+          deeper = true;
+          break;
+        }
+      }
+    }
+    expect(level).toBe(3);
+  });
+
   test('TestPolytreeUnion4 (upstream #15)', () => {
     // T's long edge runs within half a unit inside Q's, so two of T's vertices test inside Q though the third is
     // far out. T and Q must stay siblings when other rings change the sweep owner chain
