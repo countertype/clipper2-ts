@@ -2,7 +2,9 @@
 
 All changes to this project will be documented in this file
 
-## [3.0.0-1]
+## [3.0.1]
+
+The major version follows upstream Clipper2. Minor and patch versions are this package's own. Current as of PolyClipping/Clipper2 [7f9b3ac6](https://github.com/PolyClipping/Clipper2/commit/7f9b3ac6)
 
 ### Added
 
