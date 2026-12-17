@@ -1,7 +1,7 @@
 // A three-point ring with two corners within a unit of each other is dropped as a leftover of rounding.
 // An input triangle of that size is a region, and is returned (PolyClipping/Clipper2 #27).
 import { describe, test, expect } from 'vitest';
-import { Clipper, Clipper64, ClipType, FillRule, PointInPolygonResult, PolyTree64, type Paths64 } from '../src';
+import { Clipper, Clipper64, ClipperBase, ClipType, FillRule, PointInPolygonResult, PolyTree64, type Paths64 } from '../src';
 
 // the triangles reported in the issue, then a long thin one
 const triangles: number[][] = [
@@ -109,6 +109,29 @@ describe('very small input triangles (PolyClipping/Clipper2 #27)', () => {
     const tree = new PolyTree64();
     clipper.execute(ClipType.Union, FillRule.NonZero, tree);
     expect(tree.count).toBe(800);
+  });
+
+  test('a centroid on an edge or at a vertex has no winding from that edge', () => {
+    const edgeWinding = (ClipperBase as unknown as {
+      edgeWinding(px: number, py: number, nx: number, ny: number, qx: number, qy: number): number;
+    }).edgeWinding;
+    const q = [5, 5];
+    // every edge with an end at q, and level edges through q
+    for (const other of [[9, 5], [1, 5], [5, 9], [5, 1], [9, 9], [1, 1], [9, 1], [1, 9]]) {
+      expect(edgeWinding(q[0], q[1], other[0], other[1], q[0], q[1])).toBeNaN();
+      expect(edgeWinding(other[0], other[1], q[0], q[1], q[0], q[1])).toBeNaN();
+    }
+    expect(edgeWinding(1, 5, 9, 5, 5, 5)).toBeNaN();
+    expect(edgeWinding(9, 5, 1, 5, 5, 5)).toBeNaN();
+    // level edges beside q, and edges that stay above or below it
+    expect(edgeWinding(6, 5, 9, 5, 5, 5)).toBe(0);
+    expect(edgeWinding(4, 5, 1, 5, 5, 5)).toBe(0);
+    expect(edgeWinding(1, 1, 9, 4, 5, 5)).toBe(0);
+    expect(edgeWinding(1, 9, 9, 6, 5, 5)).toBe(0);
+    // an edge crossing q's height to its right winds by its direction, and one to its left does not
+    expect(Math.abs(edgeWinding(8, 1, 8, 9, 5, 5)) + Math.abs(edgeWinding(2, 1, 2, 9, 5, 5))).toBe(1);
+    expect(edgeWinding(8, 1, 8, 9, 5, 5) + edgeWinding(8, 9, 8, 1, 5, 5)).toBe(0);
+    expect(edgeWinding(2, 1, 2, 9, 5, 5) + edgeWinding(2, 9, 2, 1, 5, 5)).toBe(0);
   });
 
   test('a thin triangle between rounded crossings is dropped where the input is not filled', () => {

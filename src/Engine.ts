@@ -2527,9 +2527,9 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       outrec.pts! : outrec.pts!.next!;
   }
 
-  // (the search always starts from the first edge, as in C++: joined edges are kept
-  // together even out of curX order, so a later starting point can skip the right place)
-  // finger is the left bound inserted just before ae at the same y. The scan resumes there when it and its
+  // C++ always starts the search from the first edge: joined edges are kept together even out of curX order, so a
+  // later starting point can skip the right place.
+  // TS: finger is the left bound inserted just before ae at the same y. The scan resumes there when it and its
   // predecessor lie strictly left of ae, since only a skipped join partner can precede the finger with a larger curX
   private insertLeftEdge(ae: Active, finger: Active | null): void {
     if (this.actives === null) {
@@ -3795,7 +3795,8 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
       if (outrec.pts === null) return;
       const wasTriangle = outrec.pts.prev === outrec.pts.next!.next;
       if (!this.removeCollinear(outrec)) return;
-      // the points taken off enclosed no area, so a ring they leave as a triangle is the region it was and is kept
+      // the points taken off enclosed no area, so a ring they leave as a triangle is the region it was and is kept.
+      // It skips the very small triangle test below on purpose: that test's width check drops thin regions like it
       if (!wasTriangle && outrec.pts!.prev === outrec.pts!.next!.next) return;
     }
 
@@ -4086,7 +4087,10 @@ protected buildTree(polytree: PolyPathBase, solutionOpen: Paths64): void {
   // large to tell
   private static edgeWinding(px: number, py: number, nx: number, ny: number, qx: number, qy: number): number {
     if ((py <= qy) === (ny <= qy)) {
-      return py === qy && ny === qy && (px <= qx) !== (nx < qx) ? NaN : 0;
+      // level with q, the edge holds q unless both ends are to one side of it
+      if (py === qy && ny === qy) return (px < qx) === (nx < qx) && px !== qx && nx !== qx ? 0 : NaN;
+      // an edge that only reaches q's level at one end holds q when that end is q
+      return (py === qy && px === qx) || (ny === qy && nx === qx) ? NaN : 0;
     }
     const dx1 = nx - px, dy1 = ny - py, dx2 = qx - nx, dy2 = qy - ny;
     let side: number;

@@ -525,6 +525,14 @@ describe('offset tests ported from upstream TestOffsets.cpp', () => {
     expect(Clipper.ellipseD({ x: 0, y: 0 }, Infinity, 0, 4)).toEqual([]);
     expect(Clipper.ellipseD({ x: 0, y: 0 }, NaN)).toEqual([]);
 
+    // TS: the limit is 2^22 steps, which a radius of about 1.78e12 reaches
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2e12)).toEqual([]);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 2e12)).toEqual([]);
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 1e10)).toHaveLength(314159);
+    expect(Clipper.ellipseD({ x: 0, y: 0 }, 1e10)).toHaveLength(314159);
+    // a step count that is given is used as it is
+    expect(Clipper.ellipse({ x: 0, y: 0 }, 2e12, 0, 8)).toHaveLength(8);
+
     // an integral ellipse's points must lie within the coordinate range
     expect(Clipper.ellipse({ x: 1023, y: 0 }, 2 ** 53 - 1023, 1, 4)).toEqual([]);
     expect(Clipper.ellipse({ x: 0, y: 0 }, 2 ** 53, 1, 4)).toEqual([]);

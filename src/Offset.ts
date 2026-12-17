@@ -634,12 +634,9 @@ export class ClipperOffset {
     return this.fail("ClipperOffset: delta must be finite and within Number.MAX_SAFE_INTEGER");
   }
 
-  // TS: an arc of more steps than this fails the offset. C++ allows what an int holds, 2^31 - 1, but memory here
-  // runs out well before that, and an arc at this limit still builds with room to spare
-  private static readonly maxArcSteps = 4194304; // 2^22
-
+  // TS: an arc of more steps than InternalClipper.maxArcSteps fails the offset
   private checkArcSteps(steps: number): number {
-    if (!(steps <= ClipperOffset.maxArcSteps)) {
+    if (!(steps <= InternalClipper.maxArcSteps)) {
       this.fail("ClipperOffset: arcTolerance is too small for this delta, an arc would need more than 2^22 steps");
     }
     return steps;

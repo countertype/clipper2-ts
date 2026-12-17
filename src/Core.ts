@@ -151,8 +151,9 @@ const IC_defaultMinimumEdgeLength = 0.1;
 const IC_maxCoordForSafeAreaProduct = Math.floor(maxDeltaForSafeProduct / 2);
 // Bound for |a|,|b|,|c|,|d| so cross^2 and denom stay safe
 const IC_maxCoordForSafeCrossSq = Math.floor(Math.sqrt(Math.sqrt(maxSafeInteger / 4)));
-// the most steps an arc or an ellipse can have, which is what an int holds in C++
-const IC_maxArcSteps = 2147483647;
+// TS: the most steps an arc or a default ellipse can have. C++ allows what an int holds, 2^31 - 1, but memory here
+// runs out well before that, and a path at this limit still builds with room to spare
+const IC_maxArcSteps = 4194304; // 2^22
 
 // --- public functions (module-level for direct internal calls) ---
 
@@ -864,8 +865,10 @@ export function ellipse64(center: Point64, radiusX: number, radiusY: number = 0,
   if (!(Math.abs(center.x) + radiusX <= maxSafeInteger && Math.abs(center.y) + radiusY <= maxSafeInteger)) return [];
 
   if (steps <= 2) {
-    // (within the coordinate range this stays far below maxArcSteps)
-    steps = Math.trunc(Math.PI * Math.sqrt((radiusX + radiusY) / 2)); // truncated, as in C++
+    // a half unit of accuracy needs this many steps, and a circle needing more than maxArcSteps can't be built
+    const needed = Math.PI * Math.sqrt((radiusX + radiusY) / 2);
+    if (!(needed <= IC_maxArcSteps)) return [];
+    steps = Math.trunc(needed); // truncated, as in C++
     if (steps < 3) steps = 3; // TS: C++ has no minimum
   }
 
