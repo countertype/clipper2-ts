@@ -445,6 +445,9 @@ function checkCastInt64(val: number): number {
   return Math.round(val);
 }
 
+// segments shorter than 8 units keep a rounded crossing that lies beside one of their ends
+const minSnapLenSq = 64;
+
 // GetLineIntersectPt - returns the intersection point if non-parallel, or null.
 // The point will be constrained to seg1. However, it's possible that the point
 // won't be inside seg2, even when it hasn't been constrained (ie inside seg1).
@@ -491,11 +494,49 @@ function getLineIntersectPt(
   } else {
     // rounded, so that 'ip' stays within half a unit of the crossing
     // (Math.round gives -0 for values from -0.5 to -0; adding 0 makes that 0)
-    return {
-      x: roundToEven(ln1a.x + t * dx1) + 0,
-      y: roundToEven(ln1a.y + t * dy1) + 0,
-      z: 0
-    };
+    const x = roundToEven(ln1a.x + t * dx1) + 0;
+    const y = roundToEven(ln1a.y + t * dy1) + 0;
+
+    // an end of one segment within half a unit of the other's line is the crossing as nearly
+    // as rounding can place it, so a crossing rounded beside it takes that end rather than
+    // leave near coincident edges a vertex a unit away. A unit's move can reshape what short
+    // segments bound, so they keep the rounded crossing
+    // TS: C++ tests all four ends against the other line first. Here only an end within a unit
+    // of the crossing is tested, which gives the same point
+    if (!((Math.abs(ln1a.x - x) <= 1 && Math.abs(ln1a.y - y) <= 1) ||
+      (Math.abs(ln1b.x - x) <= 1 && Math.abs(ln1b.y - y) <= 1) ||
+      (Math.abs(ln2a.x - x) <= 1 && Math.abs(ln2a.y - y) <= 1) ||
+      (Math.abs(ln2b.x - x) <= 1 && Math.abs(ln2b.y - y) <= 1))) {
+      return { x, y, z: 0 };
+    }
+
+    let nearest: Point64 | null = null;
+    let nearestDist = 3; // more than the largest distance a snap may cover
+    let lenSq1 = -1, lenSq2 = -1;
+
+    for (let i = 0; i < 4; i++) {
+      const end = i === 0 ? ln1a : i === 1 ? ln1b : i === 2 ? ln2a : ln2b;
+      const ex = Math.abs(end.x - x);
+      const ey = Math.abs(end.y - y);
+      if (ex > 1 || ey > 1 || ex + ey >= nearestDist) continue;
+
+      if (lenSq1 < 0) {
+        lenSq1 = dx1 * dx1 + dy1 * dy1;
+        lenSq2 = dx2 * dx2 + dy2 * dy2;
+        if (lenSq1 < minSnapLenSq || lenSq2 < minSnapLenSq) break;
+      }
+
+      // (an end of segment 1 is measured from line 2, and an end of segment 2 from line 1)
+      const off = i < 2 ?
+        Math.abs(safeMultiplyDifference(dx2, end.y - ln2a.y, dy2, end.x - ln2a.x)) :
+        Math.abs(safeMultiplyDifference(dx1, end.y - ln1a.y, dy1, end.x - ln1a.x));
+      if (off > 0.5 * Math.sqrt(i < 2 ? lenSq2 : lenSq1)) continue;
+
+      nearest = end;
+      nearestDist = ex + ey;
+    }
+
+    return nearest !== null ? { x: nearest.x, y: nearest.y, z: 0 } : { x, y, z: 0 };
   }
 }
 
