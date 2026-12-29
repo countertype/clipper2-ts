@@ -453,6 +453,34 @@ describe('polygon tests ported from upstream TestPolygons.cpp', () => {
     expect([ip!.x, ip!.y]).toEqual([0, 0]);
   });
 
+  test('TestIntersectSnapsToNearbyEnd', () => {
+    // the lines cross at (0.73, 0.09), which rounds to (1, 0), a unit beside the first segment's
+    // start, and that start lies within half a unit of the second segment
+    const ip = InternalClipper.getLineIntersectPt(
+      { x: 0, y: 0 }, { x: 8, y: 1 }, { x: -12, y: 2 }, { x: 8, y: -1 });
+    expect(ip).not.toBeNull();
+    expect([ip!.x, ip!.y]).toEqual([0, 0]);
+  });
+
+  test('TestSelfClipKeepsSpike (PolyClipping/Clipper2 #28)', () => {
+    // at y = 5 the edge from 6,8 to 9,1 lies 2/7 right of the minimum at 7,5 and rounds onto it, and its top is in
+    // line with the minimum's right bound, so the two edges seem to run together
+    const subject: Paths64 = [Clipper.makePath([1,1, 1,8, 4,5, 6,8, 9,1, 8,3, 7,5])];
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Union, subject, subject, FillRule.NonZero))).toBe(22);
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Intersection, subject, subject, FillRule.NonZero))).toBe(22);
+  });
+
+  test('TestSelfClipSkipsTiedCrossings (PolyClipping/Clipper2 #28)', () => {
+    // at y = 8 the edge from 0,10 to 3,0 lies 0.4 left of the minimum at 1,8, and at y = 15 the edges from 17,22 and
+    // 14,28 lie 0.45 and 0.2 left of the minimum at 22,15, yet all of them round onto their minimum
+    const lobe: Paths64 = [Clipper.makePath([3,0, 0,10, 8,4, 1,8, 1,7])];
+    const spike: Paths64 = [Clipper.makePath([30,2, 17,22, 14,28, 23,13, 22,15])];
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Union, lobe, lobe, FillRule.NonZero))).toBe(6);
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Intersection, lobe, lobe, FillRule.NonZero))).toBe(6);
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Union, spike, spike, FillRule.NonZero))).toBe(7.5);
+    expect(Clipper.areaPaths(Clipper.booleanOp(ClipType.Intersection, spike, spike, FillRule.NonZero))).toBe(7.5);
+  });
+
   test('TestHorzSpikes (#720)', () => {
     const paths: Paths64 = [
       Clipper.makePath([1600,0, 1600,100, 2050,100, 2050,300, 450,300, 450,0]),

@@ -1352,6 +1352,55 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
   if (this.succeeded) this.processHorzJoins();
 }
 
+  // Check separation at the first top the sweep reaches. Allow a common top.
+  private static staysApart(r: Active, b: Active, side: number): boolean {
+    if (r.top.x === b.top.x && r.top.y === b.top.y) return true;
+    return b.top.y > r.top.y ?
+      InternalClipper.crossProductSign(r.bot, r.top, b.top) === side :
+      InternalClipper.crossProductSign(r.top, b.bot, b.top) === -side;
+  }
+
+  // Crossing a rounded tie can cut off a tip when a resident returns to the nearer bound's maximum. Among residents
+  // the right bound would pass, trim a disjoint left prefix or right suffix. Shared starts keep their order.
+  // Returns the resident the right bound must stop at, or null
+  private trimTiedCrossings(left: Active, right: Active): Active | null {
+    if (ClipperBase.isOpen(left) || ClipperBase.isHorizontal(left) || ClipperBase.isHorizontal(right)) return null;
+
+    let first: Active | null = null;
+    let last: Active = left;
+    let side = 0;
+    let paired = false;
+
+    for (let r = left.nextInAEL; r !== null && this.isValidAelOrder(r, right); r = r.nextInAEL) {
+      if (r.curX !== left.curX || r.joinWith !== JoinWith.None || ClipperBase.isOpen(r) ||
+        ClipperBase.isHorizontal(r)) return null;
+
+      if (side >= 0 && r.bot.x === left.bot.x && r.bot.y === left.bot.y) continue;
+
+      const d = InternalClipper.crossProductSign(r.bot, r.top, left.bot);
+
+      if (d === 0 || (side !== 0 && side !== d) || (d > 0 && r.prevInAEL !== last) ||
+        !ClipperBase.staysApart(r, left, d) || !ClipperBase.staysApart(r, right, d)) return null;
+
+      if (first === null) first = r;
+
+      last = r;
+      side = d;
+      const b = d > 0 ? left : right;
+
+      if (ClipperBase.isMaximaEdge(r) &&
+        r.vertexTop === (ClipperBase.isMaximaEdge(b) ? b.vertexTop : ClipperBase.nextVertex(b))) paired = true;
+    }
+
+    if (!paired) return null;
+
+    if (side < 0) return first;
+
+    while (left.prevInAEL !== last) this.swapPositionsInAEL(left, left.nextInAEL!);
+
+    return null;
+  }
+
   private insertLocalMinimaIntoAEL(botY: number): void {
     // Add any local minima (if any) at BotY ...
     // NB horizontal local minima edges should contain locMin.vertex.prev
@@ -1420,6 +1469,11 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
       leftBound!.isLeftBound = true;
       this.insertLeftEdge(leftBound!, finger);
       finger = leftBound;
+      let stop: Active | null = null;
+
+      if (rightBound !== null && leftBound!.nextInAEL !== null && leftBound!.nextInAEL.curX === leftBound!.curX) {
+        stop = this.trimTiedCrossings(leftBound!, rightBound);
+      }
 
       if (!this.hasOpenPaths) {
         // Closed-path-only fast path.
@@ -1445,7 +1499,7 @@ protected executeInternal(ct: ClipType, fillRule: FillRule): void {
           }
         }
 
-        while (rightBound.nextInAEL !== null &&
+        while (rightBound.nextInAEL !== null && rightBound.nextInAEL !== stop &&
                 this.isValidAelOrder(rightBound.nextInAEL, rightBound)) {
           this.intersectEdges(rightBound, rightBound.nextInAEL, rightBound.bot);
           this.swapPositionsInAEL(rightBound, rightBound.nextInAEL);
@@ -3202,6 +3256,11 @@ protected newOutRec(): OutRec {
     // get the turning direction  a1.top, a2.bot, a2.top
     const d = InternalClipper.crossProductSign(resident.top, newcomer.bot, newcomer.top);
     if (d !== 0) return d < 0;
+
+    // the resident's top is on the newcomer's line, so the resident stays on its bot's side of that line, and that
+    // side gives their order where the rounded curX hides it
+    const d2 = InternalClipper.crossProductSign(resident.bot, newcomer.bot, newcomer.top);
+    if (d2 !== 0) return d2 < 0;
 
     // edges must be collinear to get here
 

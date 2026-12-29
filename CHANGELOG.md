@@ -2,6 +2,17 @@
 
 All changes to this project will be documented in this file
 
+## [Unreleased]
+
+### Changed
+
+- `Core`: a crossing that rounds to a point a unit beside an end of one of its two segments takes that end, when the end lies within half a unit of the other segment's line and both segments are at least 8 units long. Near coincident edges are no longer left with a vertex a unit away from a shared end (PolyClipping/Clipper2 [733d8da4](https://github.com/PolyClipping/Clipper2/commit/733d8da4))
+
+### Fixed
+
+- `Engine`: `union` and `intersect` of a self-touching path keep a spike or lobe that was cut off where an edge rounded onto a new local minimum, as the path `1,1 1,8 4,5 6,8 9,1 8,3 7,5`, which came back with area 21 in place of 22. A tied bound is ordered by the bottom of the edge already there when that edge's top lies on the bound's line, and a minimum is placed past tied edges that stay clear of both its bounds in place of crossing them (PolyClipping/Clipper2 [15b09707](https://github.com/PolyClipping/Clipper2/commit/15b09707), [cf4a1602](https://github.com/PolyClipping/Clipper2/commit/cf4a1602), [#28](https://github.com/PolyClipping/Clipper2/issues/28))
+- `ramerDouglasPeucker`, `ramerDouglasPeuckerD`: a path whose last point repeats its first keeps the corner before that point, where a square given with its closing point came back as a triangle. This is fixed here ahead of upstream (PolyClipping/Clipper2 [#32](https://github.com/PolyClipping/Clipper2/issues/32))
+
 ## [3.0.1]
 
 The major version follows upstream Clipper2. Minor and patch versions are this package's own. Current as of PolyClipping/Clipper2 [7f9b3ac6](https://github.com/PolyClipping/Clipper2/commit/7f9b3ac6)
