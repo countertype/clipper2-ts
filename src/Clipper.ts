@@ -725,6 +725,9 @@ function rdp(path: Path64, begin: number, end: number, epsSqrd: number, flags: b
     let idx = 0;
     let maxD = 0;
     while (end > begin && Point64Utils.equals(path[begin], path[end])) flags[end--] = false;
+    // the range now ends at a point the loop above did not drop, and that point is kept. Without this a path
+    // whose last point repeats its first lost the corner before it (PolyClipping/Clipper2 #32)
+    flags[end] = true;
     for (let i = begin + 1; i < end; ++i) {
       // PerpendicDistFromLineSqrd - avoids expensive Sqrt()
       const d = perpendicDistFromLineSqrd64(path[i], path[begin], path[end]);
@@ -784,6 +787,7 @@ function rdpD(path: PathD, begin: number, end: number, epsSqrd: number, flags: b
     let maxD = 0;
     // (compared exactly, as in C++)
     while (end > begin && path[begin].x === path[end].x && path[begin].y === path[end].y) flags[end--] = false;
+    flags[end] = true;
     for (let i = begin + 1; i < end; ++i) {
       // PerpendicDistFromLineSqrd - avoids expensive Sqrt()
       const d = perpendicDistFromLineSqrd(path[i], path[begin], path[end]);

@@ -95,6 +95,13 @@ describe('path simplifying helpers', () => {
     const path: PathD = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }, { x: 1e-13, y: 0 }];
     expect(Clipper.ramerDouglasPeuckerD(path, 1)).toHaveLength(5);
   });
+
+  test('ramerDouglasPeucker keeps every corner of a path whose last point repeats its first (PolyClipping/Clipper2 #32)', () => {
+    const square = [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]];
+    const kept = [[0, 0], [100, 0], [100, 100], [0, 100]];
+    expect(Clipper.ramerDouglasPeucker(square.map(([x, y]) => ({ x, y })), 1).map(pt => [pt.x, pt.y])).toEqual(kept);
+    expect(Clipper.ramerDouglasPeuckerD(square.map(([x, y]) => ({ x, y })), 1).map(pt => [pt.x, pt.y])).toEqual(kept);
+  });
 });
 
 describe('path2ContainsPath1 on large paths', () => {
